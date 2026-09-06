@@ -1,6 +1,6 @@
 
 
-void kernel_gemm(float C[200][220], float A[200][240], float B[240][220])
+void kernel_gemm(float A[200][240], float B[240][220], float C[200][220])
 {
   int i, j, k;
 
