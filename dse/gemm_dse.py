@@ -69,24 +69,43 @@ def fix_permissions(path: Path) -> None:
 # ---------------------------------------------------------------------------
 # GEMM dimensions are (I, J, K), where A is I x K, B is K x J, and C is I x J.
 GEMM_TRIPLETS: list[tuple[int, int, int]] = [
-    (64, 64, 64),
-    (512, 64, 512),
-    (512, 512, 64),
-    (3072, 64, 32),
-    (3072, 128, 64),
-    (3072, 256, 128),
-    (3072, 512, 256),
-    (3072, 1024, 512),
-    (3072, 1024, 1024),
-    (3072, 1024, 3072),
-    (3072, 1024, 4096),
-    (3072, 2048, 1024),
-    (3072, 2048, 4096),
-    (3072, 3072, 1024),
-    (3072, 4096, 1024),
-    (3072, 4096, 2048),
-    (3072, 4096, 4096),
-    (2816, 3072, 8192),
+    (64, 64, 64),  # 512
+    # (512, 64, 512),  # 1024
+    # (512, 512, 64),  # 1024
+    # (2816, 3072, 8192),  # 1536
+    # (3072, 64, 32),  # 512
+    (3072, 128, 64),  # 1536
+    # (3072, 256, 128),  # 1536
+    # (3072, 512, 256),  # 1536
+    # (3072, 1024, 512),  # 1536
+    (3072, 1024, 1024),  # 1536
+    # (3072, 1024, 3072),  # 1536
+    # (3072, 1024, 4096),  # 1536
+    # (3072, 2048, 1024),  # 1536
+    # (3072, 2048, 4096),  # 1536
+    # (3072, 3072, 1024),  # 1536
+    # (3072, 4096, 1024),  # 1536
+    # (3072, 4096, 2048),  # 1536
+    (3072, 4096, 4096),  # 1536
+    # Extra from SNECKO
+    # (224, 96, 96),  # 1792
+    (224, 224, 64),  # 1792
+    # (512, 512, 96),  # 1024
+    # (512, 128, 896),  # 1024
+    (512, 192, 512),  # 1536
+    (224, 768, 768),  # 1792
+    # (512, 512, 2048),  # 1024
+    (512, 1536, 6144),  # 1536
+    # (512, 2048, 8192),  # 1024
+    # (512, 8192, 2048),  # 1024
+    # Other Extra
+    (784, 128, 1152),  # 1792
+    (196, 256, 2304),  # 1792
+    (3136, 64, 576),  # 1792
+    # (784, 128, 1152),    # 1792
+    # (196, 256, 2304),    # 1792
+    (49, 512, 4608),  # 1792
+    (784, 768, 192),  # 1792
 ]
 # Prometheus/FPGA resource budgets. Set an optional budget to None to omit the
 # corresponding command-line option and let Prometheus use its default.
@@ -95,8 +114,15 @@ DSP = 1968
 BRAM: int | None = None
 FF: int | None = None
 LUT: int | None = None
-ON_CHIP_MEM_SIZE: int | None = None # See if here i could add the urams
+ON_CHIP_MEM_SIZE_RAW: int | None = 4783104 # Number of Elements (Words, 32b) that can be stored. Both BRAM and URAM
+ON_CHIP_MEM_SIZE_PERCENTAGE: float = 0.8
 
+# Safely yields None if ON_CHIP_MEM_SIZE_RAW is None
+ON_CHIP_MEM_SIZE: int | None = (
+    int(ON_CHIP_MEM_SIZE_RAW * ON_CHIP_MEM_SIZE_PERCENTAGE)
+    if ON_CHIP_MEM_SIZE_RAW is not None
+    else None
+)
 
 DATA_BEGIN = "// PROMETHEUS_DSE_BEGIN_DATA_LAYOUT"
 DATA_END = "// PROMETHEUS_DSE_END_DATA_LAYOUT"
@@ -180,6 +206,7 @@ def run_prometheus(
         "--folder",
         str(output_dir),
         "--ap_multiple_burst",
+        "--allow_multiple_transfer",
     ]
 
     optional_budgets = {
