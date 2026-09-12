@@ -36,6 +36,11 @@ COOLDOWN_SECONDS_DEFAULT = 10
 # before assuming that the remote process is hung.
 SSH_TIMEOUT_EXTRA_SECONDS_DEFAULT = 300
 
+# Extra time beyond the expected workload duration before the remote process
+# is forcibly terminated.
+REMOTE_TIMEOUT_EXTRA_SECONDS_DEFAULT = 64
+REMOTE_KILL_GRACE_SECONDS = 5
+
 POWER_DATA_COLUMNS = [
     "FMC_Power",
     "Transceiver_Power",
@@ -144,6 +149,16 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--remote-timeout-extra-seconds",
+        type=float,
+        default=REMOTE_TIMEOUT_EXTRA_SECONDS_DEFAULT,
+        help=(
+            "Extra time added on top of the expected remote workload duration "
+            "before forcibly terminating kernel_nlp_host.exe "
+            f"(default: {REMOTE_TIMEOUT_EXTRA_SECONDS_DEFAULT})."
+        ),
+    )
+    parser.add_argument(
         "--output-dir",
         default="power_logs",
         help="Directory for power CSV files (default: power_logs).",
@@ -163,6 +178,8 @@ def parse_args():
         parser.error("--cooldown-seconds must be >= 0.")
     if args.ssh_timeout_extra_seconds <= 0:
         parser.error("--ssh-timeout-extra-seconds must be greater than 0.")
+    if args.remote_timeout_extra_seconds <= 0:
+        parser.error("--remote-timeout-extra-seconds must be greater than 0.")
 
     return args
 
@@ -299,11 +316,33 @@ def main():
         + args.extra_seconds
     )
 
+    # Give the remote workload extra wall-clock time beyond its expected
+    # duration before forcibly terminating it.
+    remote_timeout_seconds = math.ceil(
+        workload_seconds + args.remote_timeout_extra_seconds
+    )
+
     # This timeout starts only after power gathering has completed. At that
     # point, the workload should have approximately extra_seconds remaining.
     ssh_wait_timeout = math.ceil(
         args.extra_seconds + args.ssh_timeout_extra_seconds
     )
+
+    # The SSH timeout starts after stabilization and power gathering, so its
+    # effective timeout measured from remote launch is:
+    ssh_connection_timeout = math.ceil(
+        args.stabilization_seconds
+        + args.power_measure_duration
+        + ssh_wait_timeout
+    )
+
+    if remote_timeout_seconds >= ssh_connection_timeout:
+        print(
+            f"[ERROR] Remote timeout ({remote_timeout_seconds}s) must be less "
+            f"than the effective SSH connection timeout "
+            f"({ssh_connection_timeout}s)."
+        )
+        return 1
 
     print(
         f"[INFO] Remote kernel_nlp_host.exe power duration: {workload_seconds}s"
@@ -340,6 +379,8 @@ def main():
             #   iterations = 0
             shell_command = (
                 f"cd {shlex.quote(remote_design_path)} && "
+                f"exec timeout -k {REMOTE_KILL_GRACE_SECONDS}s "
+                f"{remote_timeout_seconds}s "
                 f"./kernel_nlp_host.exe kernel_nlp.xclbin 0 power {workload_seconds} 0"
             )
 

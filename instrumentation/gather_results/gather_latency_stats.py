@@ -320,6 +320,7 @@ def main():
     ]
 
     results = []
+    latency_adjustments = 0
 
     # Iterate only over run directories represented in the base CSV.
     for exp in matched_experiments:
@@ -344,6 +345,24 @@ def main():
                 exp_stats.update(profile_data)
         else:
             print(f"  -> [MISSING] summary.csv not found: {summary_path}")
+
+        if (
+            'profile_average_latency_(us)' in exp_stats
+            and 'profile_minimum_latency_(us)' in exp_stats
+            and 'lat_kernel_us' in exp_stats
+            and exp_stats['profile_average_latency_(us)']
+            < exp_stats['profile_minimum_latency_(us)']
+        ):
+            old_average = exp_stats['profile_average_latency_(us)']
+            exp_stats['profile_average_latency_(us)'] = exp_stats['lat_kernel_us']
+            latency_adjustments += 1
+            print(
+                f"  -> [SANITIZED] profile_average_latency_(us) "
+                f"{old_average:.3f} < profile_minimum_latency_(us) "
+                f"{exp_stats['profile_minimum_latency_(us)']:.3f}; "
+                f"using lat_kernel_us "
+                f"{exp_stats['lat_kernel_us']:.3f}"
+            )
 
         # Retain the experiment whenever at least benchmark or profile data
         # was parsed successfully.
@@ -399,6 +418,7 @@ def main():
         f"\nDone! Gathered latency stats for {len(results)} experiments "
         f"and saved to '{args.output}'."
     )
+    print(f"Total latency adjustments made: {latency_adjustments}")
 
 
 if __name__ == "__main__":
