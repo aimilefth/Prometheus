@@ -20,10 +20,10 @@ KBIT_PER_MBIT = 1024.0
 
 DEVICE_CONFIGS = {
     "vck190": {
-        "hw_info_file": "../../analytical_model/dse/hw_info.json.vck190",
+        "hw_info_file": "hw_info.json.vck190",
     },
     "vek280": {
-        "hw_info_file": "../../analytical_model/dse/hw_info.json.vek280",
+        "hw_info_file": "hw_info.json.vek280",
     },
 }
 

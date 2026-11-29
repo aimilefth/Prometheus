@@ -4,14 +4,31 @@ import argparse
 import pandas as pd
 
 
-POWER_DATA_COLUMNS = [
-    'FMC_Power',
-    'Transceiver_Power',
-    'PL_Power',
-    'System_Power',
-    'FPD_Power',
-    'LPD_Power',
-]
+DEVICE_CONFIG = {
+    "vck190": {
+        "power_data_columns": [
+            'FMC_Power',
+            'Transceiver_Power',
+            'PL_Power',
+            'System_Power',
+            'FPD_Power',
+            'LPD_Power',
+        ],
+    },
+    "vek280": {
+        "power_data_columns": [
+            'FMC_Power',
+            'GTM_Power',
+            'GTY_Power',
+            'PL_Power',
+            'System_Power',
+            'FPD_Power',
+            'LPD_Power',
+        ],
+    },
+}
+
+POWER_DATA_COLUMNS = None
 
 
 # ==========================================
@@ -116,6 +133,12 @@ def main():
         description="Gather average power statistics from GEMM power measurements."
     )
     parser.add_argument(
+        '--device',
+        required=True,
+        choices=['vck190', 'vek280'],
+        help="Target FPGA device."
+    )
+    parser.add_argument(
         '--power-csv',
         required=True,
         help="Power-measurement CSV containing an Experiment column."
@@ -136,6 +159,11 @@ def main():
         help="Keep base-CSV experiments that are missing from the power CSV."
     )
     args = parser.parse_args()
+
+    global POWER_DATA_COLUMNS
+
+    device_config = DEVICE_CONFIG[args.device]
+    POWER_DATA_COLUMNS = device_config["power_data_columns"]
 
     if not os.path.isfile(args.power_csv):
         print(f"[Error] Power CSV '{args.power_csv}' does not exist.")
