@@ -23,8 +23,38 @@ except ImportError:
 
 # ====== Configuration ======
 
+DEVICE_CONFIG = {
+    "vck190": {
+        "pat_name": "VCK190",
+        "dropbear_key_path": "/home/petalinux/.ssh/id_rsa_openssh",
+        "power_data_columns": [
+            "FMC_Power",
+            "Transceiver_Power",
+            "PL_Power",
+            "System_Power",
+            "FPD_Power",
+            "LPD_Power",
+        ],
+    },
+    "vek280": {
+        "pat_name": "VEK280",
+        "dropbear_key_path": "/home/petalinux/.ssh/id_dropbear",
+        "power_data_columns": [
+            "FMC_Power",
+            "GTM_Power",
+            "GTY_Power",
+            "PL_Power",
+            "System_Power",
+            "FPD_Power",
+            "LPD_Power",
+        ],
+    },
+}
+
+PAT_NAME = None
+
 # SSH key used by the System Controller to connect to the FPGA Linux system.
-DROPBEAR_KEY_PATH = "/home/petalinux/.ssh/id_rsa_openssh"
+DROPBEAR_KEY_PATH = None
 
 # Timing defaults.
 STABILIZATION_SECONDS_DEFAULT = 20
@@ -41,14 +71,7 @@ SSH_TIMEOUT_EXTRA_SECONDS_DEFAULT = 300
 REMOTE_TIMEOUT_EXTRA_SECONDS_DEFAULT = 64
 REMOTE_KILL_GRACE_SECONDS = 5
 
-POWER_DATA_COLUMNS = [
-    "FMC_Power",
-    "Transceiver_Power",
-    "PL_Power",
-    "System_Power",
-    "FPD_Power",
-    "LPD_Power",
-]
+POWER_DATA_COLUMNS = None
 
 # ===========================
 
@@ -90,6 +113,12 @@ def parse_args():
         help="Username on the FPGA Linux system.",
     )
 
+    parser.add_argument(
+        "--device",
+        required=True,
+        choices=["vck190", "vek280"],
+        help="Target FPGA device.",
+    )
     parser.add_argument(
         "--remote-base-path",
         required=True,
@@ -262,7 +291,7 @@ def collect_power_data_simple_delay(
     start_time = time.monotonic()
 
     try:
-        pa_instance = poweradvantage("VCK190", "SC")
+        pa_instance = poweradvantage(PAT_NAME, "SC")
     except Exception as e:
         print(f"[FATAL] Could not initialize poweradvantage library: {e}")
         return []
@@ -282,6 +311,15 @@ def collect_power_data_simple_delay(
 
 def main():
     args = parse_args()
+
+    global PAT_NAME
+    global DROPBEAR_KEY_PATH
+    global POWER_DATA_COLUMNS
+
+    device_config = DEVICE_CONFIG[args.device]
+    PAT_NAME = device_config["pat_name"]
+    DROPBEAR_KEY_PATH = device_config["dropbear_key_path"]
+    POWER_DATA_COLUMNS = device_config["power_data_columns"]
 
     if not os.path.isdir(args.run_directory):
         print(f"[ERROR] Run directory does not exist: {args.run_directory}")

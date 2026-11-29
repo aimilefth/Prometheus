@@ -12,6 +12,16 @@ except ImportError:
     exit(1)
 
 
+DEVICE_CONFIGS = {
+    'vck190': {
+        'vitis_dir': '_x.hw.xilinx_vck190_base_dfx_202520_1',
+    },
+    'vek280': {
+        'vitis_dir': '_x.hw.vek280_custom_dfx',
+    },
+}
+
+
 # ==========================================
 # Utility Functions
 # ==========================================
@@ -69,7 +79,6 @@ def get_hw_experiments(hw_designs_dir):
         if (exp.startswith('kernel_nlp_') or exp.startswith('gemm_'))
         and os.path.isdir(os.path.join(hw_designs_dir, exp))
     )
-
 
 
 # ==========================================
@@ -238,6 +247,12 @@ def main():
         default='resources_stats.csv',
         help="Output CSV filename."
     )
+    parser.add_argument(
+        '--device',
+        choices=DEVICE_CONFIGS.keys(),
+        default='vck190',
+        help="Target device (default: vck190)."
+    )
     args = parser.parse_args()
 
     if not os.path.isdir(args.hw_designs_dir):
@@ -258,7 +273,7 @@ def main():
 
         base_vitis_dir = os.path.join(
             exp_dir,
-            '_x.hw.xilinx_vck190_base_dfx_202520_1'
+            DEVICE_CONFIGS[args.device]['vitis_dir']
         )
 
         if not os.path.exists(base_vitis_dir):
