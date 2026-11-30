@@ -182,6 +182,17 @@ def point_name(point: tuple[int, int, int]) -> str:
     return f"gemm_I{i}_J{j}_K{k}"
 
 
+def point_dir_name(
+    point: tuple[int, int, int],
+    precision_request: PrecisionRequest | None = None,
+) -> str:
+    base = point_name(point)
+    if precision_request is None:
+        return base
+    spec = precision_request.resolve(gemm_k=point[2])
+    return f"{base}_a{spec.a_bits}_b{spec.b_bits}_c{spec.c_bits}"
+
+
 def make_input_kernel(point: tuple[int, int, int]) -> str:
     i_size, j_size, k_size = point
     return textwrap.dedent(
@@ -215,9 +226,10 @@ def run_prometheus(
     prometheus_root: Path = PROMETHEUS_OUTPUT_DIR,
     precision_request: PrecisionRequest | None = None,
 ) -> Path:
-    name = point_name(point)
-    input_file = INPUT_DIR / f"{name}.c"
-    output_dir = prometheus_root / name
+    base_name = point_name(point)
+    dir_name = point_dir_name(point, precision_request)
+    input_file = INPUT_DIR / f"{base_name}.c"
+    output_dir = prometheus_root / dir_name
 
     INPUT_DIR.mkdir(parents=True, exist_ok=True)
     prometheus_root.mkdir(parents=True, exist_ok=True)
@@ -393,12 +405,6 @@ def resolve_precision(
     return req.label, req
 
 
-def resolve_prometheus_dir(precision_label: str) -> Path:
-    if precision_label == "float32":
-        return PROMETHEUS_OUTPUT_DIR
-    return DSE_DIR / f"generated_{precision_label}"
-
-
 def resolve_output_dir(precision_label: str, output_dir: Path | None) -> Path:
     if output_dir is not None:
         return output_dir
@@ -415,8 +421,8 @@ def create_build(
     output_root: Path = BUILD_DIR,
     precision_request: PrecisionRequest | None = None,
 ) -> tuple[Path, str]:
-    name = point_name(point)
-    build_dir = output_root / name
+    dir_name = point_dir_name(point, precision_request)
+    build_dir = output_root / dir_name
 
     if not TEMPLATE_DIR.is_dir():
         raise DseError(f"Template directory not found: {TEMPLATE_DIR}")
@@ -574,14 +580,15 @@ def main() -> int:
     except TransformError as exc:
         parser.error(str(exc))
 
-    prometheus_root = resolve_prometheus_dir(precision_label)
+    prometheus_root = PROMETHEUS_OUTPUT_DIR
     output_root = resolve_output_dir(precision_label, args.output_dir)
     succeeded: list[str] = []
     failed: list[tuple[str, str]] = []
 
     for point in dict.fromkeys(GEMM_TRIPLETS):
-        name = point_name(point)
-        print(f"[gemm-dse] generating {name} ({precision_label})", flush=True)
+        base_name = point_name(point)
+        dir_name = point_dir_name(point, precision_request)
+        print(f"[gemm-dse] generating {dir_name} ({precision_label})", flush=True)
 
         try:
             generated = run_prometheus(
@@ -600,9 +607,9 @@ def main() -> int:
             )
         except (DseError, TransformError, OSError, subprocess.CalledProcessError) as exc:
             message = f"{type(exc).__name__}: {exc}"
-            failed.append((name, message))
+            failed.append((dir_name, message))
             print(
-                f"[gemm-dse] FAILED {name}: {message}",
+                f"[gemm-dse] FAILED {dir_name}: {message}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -615,9 +622,9 @@ def main() -> int:
             # Catch unexpected per-design failures without swallowing
             # KeyboardInterrupt or SystemExit.
             message = f"{type(exc).__name__}: {exc}"
-            failed.append((name, message))
+            failed.append((dir_name, message))
             print(
-                f"[gemm-dse] FAILED {name}: {message}",
+                f"[gemm-dse] FAILED {dir_name}: {message}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -628,14 +635,14 @@ def main() -> int:
             continue
         finally:
             # Fix permissions for all created paths for this matrix point
-            fix_permissions(INPUT_DIR / f"{name}.c")
-            fix_permissions(prometheus_root / name)
-            fix_permissions(output_root / name)
+            fix_permissions(INPUT_DIR / f"{base_name}.c")
+            fix_permissions(prometheus_root / dir_name)
+            fix_permissions(output_root / dir_name)
             fix_permissions(INPUT_DIR)
             fix_permissions(prometheus_root)
             fix_permissions(output_root)
 
-        succeeded.append(name)
+        succeeded.append(dir_name)
         print(f"[gemm-dse] created {build} ({resolved_label})", flush=True)
 
     print(

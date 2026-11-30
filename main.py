@@ -181,11 +181,22 @@ if __name__ == "__main__":
         if args.graph_partitioning:
             split = splitKernel.Identify("new.cpp", nlp_file, analysis, schedule, UB, LB, statements, iterators, output, headers, arguments, name_function, pragmas, pragmas_top)
             memoryBoundSplit.memoryBound(res, args.folder, split, "new.cpp", nlp_file, analysis, schedule, UB, LB, statements, iterators, output, headers, arguments, name_function, pragmas, pragmas_top)
-            os.system(f"cd {args.folder} && {AMPL_CMD} nlp.mod > nlp.log 2>&1")
+            ampl_rc = os.system(f"cd {args.folder} && {AMPL_CMD} nlp.mod > nlp.log 2>&1")
             splitKernel.splitKernel("new.cpp", nlp_file, analysis, schedule, UB, LB, statements, iterators, output, headers, arguments, name_function, pragmas, pragmas_top)
         else:
             memoryBound.memoryBound(res, args.folder, args.allow_multiple_transfer, args.ap_multiple_burst, "new.cpp", nlp_file, analysis, schedule, UB, LB, statements, iterators, output, headers, arguments, name_function, pragmas, pragmas_top)
-            os.system(f"cd {args.folder} && {AMPL_CMD} nlp.mod > nlp.log 2>&1")
+            ampl_rc = os.system(f"cd {args.folder} && {AMPL_CMD} nlp.mod > nlp.log 2>&1")
+
+        nlp_log_text = ""
+        if os.path.isfile(nlp_log):
+            with open(nlp_log, "r") as f_log:
+                nlp_log_text = f_log.read()
+        if ampl_rc != 0 or "obj =" not in nlp_log_text:
+            tail = "\n".join(nlp_log_text.strip().splitlines()[-20:])
+            raise RuntimeError(
+                f"AMPL/Gurobi failed (exit={ampl_rc}) for {nlp_file}. "
+                f"Check {nlp_log}:\n{tail}"
+            )
 
 
 
@@ -209,16 +220,19 @@ if __name__ == "__main__":
         pass
 
     for id_slr in range(res.SLR):
-        try:
-            os.system(f"clang-format -i {output.replace('output.cpp', f'slr{id_slr}.cpp')}")
-        except:
-            pass
+        slr_file = output.replace("output.cpp", f"slr{id_slr}.cpp")
+        if os.path.isfile(slr_file):
+            try:
+                os.system(f"clang-format -i {slr_file}")
+            except:
+                pass
 
-    h_file = output.split(".")[0] + ".h"
-    try:
-        os.system(f"clang-format -i {h_file}")
-    except:
-        pass
+    for h_file in (output.split(".")[0] + ".h", output.split(".")[0] + "_2.h"):
+        if os.path.isfile(h_file):
+            try:
+                os.system(f"clang-format -i {h_file}")
+            except:
+                pass
     try:
         os.system(f"clang-format -i {host_name}")
     except:
