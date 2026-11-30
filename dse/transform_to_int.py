@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
 """Transform Prometheus float32 GEMM HLS builds into arbitrary-bitwidth ap_int builds.
 
-Uses Vitis HLS `<ap_int.h>` signed arbitrary-precision integers:
-  * A and B on-chip (FIFOs, BRAM/URAM buffers, compute): ap_int<W>  (1 <= W <= 32)
-  * C on-chip and off-chip: ap_int<32>
-  * Off-chip m_axi bus ports (vA, vB) and host buffers:
-      smallest byte-aligned power-of-2 container >= W:
-        1..8  bits -> ap_int<8>  on m_axi, int8_t  on host
-        9..16 bits -> ap_int<16> on m_axi, int16_t on host
-       17..32 bits -> ap_int<32> on m_axi, int32_t on host
-    When W < bus width, load_vA/load_vB narrow each lane from ap_int<BUS_W> to
-    ap_int<W> in a fully unrolled loop (zero-cost wire slicing in RTL, II=1).
-    This guarantees legal power-of-2 m_axi port widths (8..512 bits) and exact
-    byte-for-byte layout agreement with XRT host buffers for every W in 1..32.
+Uses Vitis HLS `<ap_int.h>` signed arbitrary-precision integers with independent
+bitwidths for A, B, and C:
+  * A on-chip (FIFO, BRAM/URAM buffers, compute): ap_int<a_bits>  (1 <= a_bits <= 32)
+  * B on-chip (FIFO, BRAM/URAM buffers, compute): ap_int<b_bits>  (1 <= b_bits <= 32)
+  * C on-chip (FIFO, BRAM/URAM buffers, accum):   ap_int<c_bits>  (1 <= c_bits <= 64)
+    By default (when c_bits is omitted), C uses the exact minimum needed width:
+      c_bits = a_bits + b_bits + 1 + ceil(log2(K))
+    where K is read from GEMM_K in host_visible.h (or passed explicitly).
+  * Off-chip m_axi bus ports (vA, vB, vC) and host buffers use the smallest
+    power-of-2 byte container >= bitwidth:
+       1..8  bits -> ap_int<8>  on m_axi, int8_t  on host
+       9..16 bits -> ap_int<16> on m_axi, int16_t on host
+      17..32 bits -> ap_int<32> on m_axi, int32_t on host
+      33..64 bits -> ap_int<64> on m_axi, int64_t on host
+    When an operand's bitwidth is smaller than its bus container, load_vA /
+    load_vB narrow each lane (wire slicing, II=1) and store_vC widens each lane
+    (sign extension, II=1). This keeps all m_axi ports legal powers of 2
+    (8..1024 bits) and byte-aligned with XRT host buffers.
 
-Can be imported and called from gemm_dse.py or run standalone from the CLI:
-  python3 dse/transform_to_int.py --bitwidth 4 <input_build_dir> <output_build_dir>
-  python3 dse/transform_to_int.py --precision int6 <input_build_dir> <output_build_dir>
-  python3 dse/transform_to_int.py --bitwidth 12 --in-place <build_dir>
+Examples:
+  python3 dse/transform_to_int.py --a-bits 4 --b-bits 8 <in_dir> <out_dir>
+  python3 dse/transform_to_int.py --a-bits 4 --b-bits 8 --c-bits 24 <in_dir> <out_dir>
+  python3 dse/transform_to_int.py --precision a4_b8 <in_dir> <out_dir>
+  python3 dse/transform_to_int.py --bitwidth 6 <in_dir> <out_dir>
 """
 
 from __future__ import annotations
@@ -31,16 +38,30 @@ import sys
 
 
 MIN_BITWIDTH = 1
-MAX_BITWIDTH = 32
-ACCUM_BITWIDTH = 32
-DEFAULT_BITWIDTH = 8
-DEFAULT_PRECISION = f"int{DEFAULT_BITWIDTH}"
+MAX_AB_BITWIDTH = 32
+MAX_C_BITWIDTH = 64
+DEFAULT_AB_BITWIDTH = 8
 
-_PRECISION_RE = re.compile(r"^(?:ap_)?int(?:<(\d+)>|(\d+))$")
+_SINGLE_PREC_RE = re.compile(r"^(?:ap_)?int(?:<(\d+)>|(\d+))$")
+_AB_PREC_RE = re.compile(r"^a(\d+)_b(\d+)(?:_c(\d+))?$")
+_INT_TUPLE_PREC_RE = re.compile(
+    r"^(?:ap_)?int(\d+)_(?:ap_)?int(\d+)(?:_(?:ap_)?int(\d+))?$"
+)
 
 
 class TransformError(RuntimeError):
     """Raised when a build cannot be cleanly transformed to integer types."""
+
+
+def ceil_log2(value: int) -> int:
+    if value <= 0:
+        raise TransformError(f"GEMM_K must be positive, got {value}")
+    return (value - 1).bit_length()
+
+
+def default_c_bitwidth(a_bits: int, b_bits: int, gemm_k: int) -> int:
+    """Compute exact required accumulator width: a_bits + b_bits + 1 + ceil(log2(K))."""
+    return a_bits + b_bits + 1 + ceil_log2(gemm_k)
 
 
 def _bus_bitwidth_for(bits: int) -> int:
@@ -50,55 +71,134 @@ def _bus_bitwidth_for(bits: int) -> int:
         return 16
     if bits <= 32:
         return 32
-    raise TransformError(f"Unsupported bitwidth {bits}; maximum supported is {MAX_BITWIDTH}")
+    if bits <= 64:
+        return 64
+    raise TransformError(f"Unsupported bitwidth {bits}; maximum supported is {MAX_C_BITWIDTH}")
 
 
 def _host_cstdint_for(bus_bits: int) -> str:
-    return {8: "int8_t", 16: "int16_t", 32: "int32_t"}[bus_bits]
+    return {8: "int8_t", 16: "int16_t", 32: "int32_t", 64: "int64_t"}[bus_bits]
+
+
+@dataclass(frozen=True)
+class PrecisionRequest:
+    """Unresolved integer precision request (c_bits=None means auto from K)."""
+
+    a_bits: int
+    b_bits: int
+    c_bits: int | None = None
+
+    def __post_init__(self) -> None:
+        if not (MIN_BITWIDTH <= self.a_bits <= MAX_AB_BITWIDTH):
+            raise TransformError(
+                f"Bitwidth for A must be in [{MIN_BITWIDTH}, {MAX_AB_BITWIDTH}], "
+                f"got {self.a_bits}"
+            )
+        if not (MIN_BITWIDTH <= self.b_bits <= MAX_AB_BITWIDTH):
+            raise TransformError(
+                f"Bitwidth for B must be in [{MIN_BITWIDTH}, {MAX_AB_BITWIDTH}], "
+                f"got {self.b_bits}"
+            )
+        if self.c_bits is not None and not (MIN_BITWIDTH <= self.c_bits <= MAX_C_BITWIDTH):
+            raise TransformError(
+                f"Bitwidth for C must be in [{MIN_BITWIDTH}, {MAX_C_BITWIDTH}], "
+                f"got {self.c_bits}"
+            )
+
+    @property
+    def label(self) -> str:
+        base = f"int{self.a_bits}" if self.a_bits == self.b_bits else f"a{self.a_bits}_b{self.b_bits}"
+        if self.c_bits is not None:
+            return f"{base}_c{self.c_bits}"
+        return base
+
+    def resolve(self, gemm_k: int | None = None) -> IntPrecisionSpec:
+        if self.c_bits is not None:
+            c_bits = self.c_bits
+        else:
+            if gemm_k is None:
+                raise TransformError(
+                    "GEMM_K is required to auto-compute default C bitwidth "
+                    "(a_bits + b_bits + 1 + ceil(log2(K)))"
+                )
+            c_bits = default_c_bitwidth(self.a_bits, self.b_bits, gemm_k)
+            if c_bits > MAX_C_BITWIDTH:
+                raise TransformError(
+                    f"Auto-computed C bitwidth ({self.a_bits} + {self.b_bits} + 1 + "
+                    f"ceil(log2({gemm_k})) = {c_bits}) exceeds maximum supported "
+                    f"host/bus width ({MAX_C_BITWIDTH}); pass --c-bits <= {MAX_C_BITWIDTH} explicitly"
+                )
+        return IntPrecisionSpec(a_bits=self.a_bits, b_bits=self.b_bits, c_bits=c_bits)
 
 
 @dataclass(frozen=True)
 class IntPrecisionSpec:
-    """Target signed ap_int data types for GEMM operands A, B and accumulator C."""
+    """Resolved signed ap_int bitwidths for A, B, and C."""
 
-    ab_bits: int
-    c_bits: int = ACCUM_BITWIDTH
+    a_bits: int
+    b_bits: int
+    c_bits: int
 
     def __post_init__(self) -> None:
-        if not (MIN_BITWIDTH <= self.ab_bits <= MAX_BITWIDTH):
+        if not (MIN_BITWIDTH <= self.a_bits <= MAX_AB_BITWIDTH):
             raise TransformError(
-                f"Bitwidth for A/B must be in [{MIN_BITWIDTH}, {MAX_BITWIDTH}], "
-                f"got {self.ab_bits}"
+                f"Bitwidth for A must be in [{MIN_BITWIDTH}, {MAX_AB_BITWIDTH}], "
+                f"got {self.a_bits}"
             )
-        if self.c_bits != ACCUM_BITWIDTH:
+        if not (MIN_BITWIDTH <= self.b_bits <= MAX_AB_BITWIDTH):
             raise TransformError(
-                f"Output C bitwidth is fixed at {ACCUM_BITWIDTH}, got {self.c_bits}"
+                f"Bitwidth for B must be in [{MIN_BITWIDTH}, {MAX_AB_BITWIDTH}], "
+                f"got {self.b_bits}"
+            )
+        if not (MIN_BITWIDTH <= self.c_bits <= MAX_C_BITWIDTH):
+            raise TransformError(
+                f"Bitwidth for C must be in [{MIN_BITWIDTH}, {MAX_C_BITWIDTH}], "
+                f"got {self.c_bits}"
             )
 
     @property
     def name(self) -> str:
-        return f"int{self.ab_bits}"
+        return f"a{self.a_bits}_b{self.b_bits}_c{self.c_bits}"
 
     @property
-    def ab_bus_bits(self) -> int:
-        return _bus_bitwidth_for(self.ab_bits)
+    def a_bus_bits(self) -> int:
+        return _bus_bitwidth_for(self.a_bits)
+
+    @property
+    def b_bus_bits(self) -> int:
+        return _bus_bitwidth_for(self.b_bits)
 
     @property
     def c_bus_bits(self) -> int:
         return _bus_bitwidth_for(self.c_bits)
 
+    def bits_for(self, matrix: str) -> int:
+        if matrix == "A":
+            return self.a_bits
+        if matrix == "B":
+            return self.b_bits
+        if matrix == "C":
+            return self.c_bits
+        raise TransformError(f"Unknown matrix identifier: {matrix!r}")
+
+    def bus_bits_for(self, matrix: str) -> int:
+        return _bus_bitwidth_for(self.bits_for(matrix))
+
+    def needs_bus_narrowing(self, matrix: str) -> bool:
+        return self.bits_for(matrix) != self.bus_bits_for(matrix)
+
     @property
-    def needs_ab_narrowing(self) -> bool:
-        return self.ab_bits != self.ab_bus_bits
+    def needs_c_widening(self) -> bool:
+        return self.c_bits != self.c_bus_bits
 
     # Kernel (HLS) scalar types using ap_int<W>
     @property
     def a_kernel_scalar(self) -> str:
-        return f"ap_int<{self.ab_bits}>"
+        return f"ap_int<{self.a_bits}>"
 
     @property
     def b_kernel_scalar(self) -> str:
-        return f"ap_int<{self.ab_bits}>"
+        return f"ap_int<{self.b_bits}>"
 
     @property
     def c_kernel_scalar(self) -> str:
@@ -107,58 +207,40 @@ class IntPrecisionSpec:
     # Host (standard C++ <cstdint>) storage types matching m_axi bus container width
     @property
     def a_host_scalar(self) -> str:
-        return _host_cstdint_for(self.ab_bus_bits)
+        return _host_cstdint_for(self.a_bus_bits)
 
     @property
     def b_host_scalar(self) -> str:
-        return _host_cstdint_for(self.ab_bus_bits)
+        return _host_cstdint_for(self.b_bus_bits)
 
     @property
     def c_host_scalar(self) -> str:
         return _host_cstdint_for(self.c_bus_bits)
 
-    @property
-    def ab_min(self) -> int:
-        return -(1 << (self.ab_bits - 1))
-
-    @property
-    def ab_max(self) -> int:
-        return (1 << (self.ab_bits - 1)) - 1
-
     def kernel_scalar_for(self, matrix: str) -> str:
-        if matrix in ("A", "B"):
-            return f"ap_int<{self.ab_bits}>"
-        if matrix == "C":
-            return f"ap_int<{self.c_bits}>"
-        raise TransformError(f"Unknown matrix identifier: {matrix!r}")
+        return f"ap_int<{self.bits_for(matrix)}>"
 
     def host_scalar_for(self, matrix: str) -> str:
-        if matrix in ("A", "B"):
-            return self.a_host_scalar
-        if matrix == "C":
-            return self.c_host_scalar
-        raise TransformError(f"Unknown matrix identifier: {matrix!r}")
+        return _host_cstdint_for(self.bus_bits_for(matrix))
 
     def stream_vec_for(self, matrix: str, width: str | int) -> str:
         """Vector typedef name for on-chip HLS streams / tmp_fifo."""
-        bits = self.ab_bits if matrix in ("A", "B") else self.c_bits
-        if matrix not in ("A", "B", "C"):
-            raise TransformError(f"Unknown matrix identifier: {matrix!r}")
-        return f"ap_int{bits}_{width}"
+        return f"ap_int{self.bits_for(matrix)}_{width}"
 
     def bus_vec_for(self, matrix: str, width: str | int) -> str:
         """Vector typedef name for off-chip m_axi array ports (vA, vB, vC)."""
-        bits = self.ab_bus_bits if matrix in ("A", "B") else self.c_bus_bits
-        if matrix not in ("A", "B", "C"):
-            raise TransformError(f"Unknown matrix identifier: {matrix!r}")
-        return f"ap_int{bits}_{width}"
+        return f"ap_int{self.bus_bits_for(matrix)}_{width}"
 
     def rand_expr_for(self, matrix: str, *, std_prefix: bool = False) -> str:
-        """C++ expression yielding a random signed integer in [ab_min, ab_max]."""
-        if matrix not in ("A", "B", "C"):
-            raise TransformError(f"Unknown matrix identifier: {matrix!r}")
+        """C++ expression yielding a random signed integer in [-2^(W-1), 2^(W-1)-1]."""
         rand_fn = "std::rand()" if std_prefix else "rand()"
-        bits = self.ab_bits
+        if matrix in ("A", "B"):
+            bits = self.bits_for(matrix)
+        elif matrix == "C":
+            bits = min(8, self.c_bits)
+        else:
+            raise TransformError(f"Unknown matrix identifier: {matrix!r}")
+
         if bits <= 15:
             span = 1 << bits
             half = 1 << (bits - 1)
@@ -172,45 +254,107 @@ class IntPrecisionSpec:
         )
 
 
-def parse_precision_bitwidth(precision: str) -> int:
-    """Parse precision strings like 'int4', 'int8', 'ap_int6', 'ap_int<12>'."""
-    match = _PRECISION_RE.match(precision.strip())
-    if not match:
-        raise TransformError(
-            f"Unsupported integer precision {precision!r}; "
-            f"expected 'int<W>' or 'ap_int<W>' with {MIN_BITWIDTH} <= W <= {MAX_BITWIDTH} "
-            f"(e.g. int4, int6, int8, int12, int16)"
-        )
-    bits = int(match.group(1) or match.group(2))
-    if not (MIN_BITWIDTH <= bits <= MAX_BITWIDTH):
-        raise TransformError(
-            f"Bitwidth {bits} out of supported range [{MIN_BITWIDTH}, {MAX_BITWIDTH}]"
-        )
-    return bits
+def parse_precision_string(precision: str) -> PrecisionRequest:
+    """Parse precision strings into a PrecisionRequest.
+
+    Supported formats:
+      * Single A=B width (C auto):    'int8', 'int4', 'ap_int6', 'ap_int<12>'
+      * Separate A/B (optional C):    'a4_b8', 'a4_b8_c20'
+      * Int-tuple A/B (optional C):   'int4_int8', 'int4_int8_int20'
+    """
+    raw = precision.strip()
+    m = _SINGLE_PREC_RE.match(raw)
+    if m:
+        w = int(m.group(1) or m.group(2))
+        return PrecisionRequest(a_bits=w, b_bits=w, c_bits=None)
+
+    m = _AB_PREC_RE.match(raw)
+    if m:
+        a_w = int(m.group(1))
+        b_w = int(m.group(2))
+        c_w = int(m.group(3)) if m.group(3) is not None else None
+        return PrecisionRequest(a_bits=a_w, b_bits=b_w, c_bits=c_w)
+
+    m = _INT_TUPLE_PREC_RE.match(raw)
+    if m:
+        a_w = int(m.group(1))
+        b_w = int(m.group(2))
+        c_w = int(m.group(3)) if m.group(3) is not None else None
+        return PrecisionRequest(a_bits=a_w, b_bits=b_w, c_bits=c_w)
+
+    raise TransformError(
+        f"Unsupported integer precision {precision!r}; expected 'int<W>', 'ap_int<W>', "
+        f"'a<Wa>_b<Wb>[_c<Wc>]', or 'int<Wa>_int<Wb>[_int<Wc>]'"
+    )
 
 
-def make_precision_spec(
+def make_precision_request(
     *,
     precision: str | None = None,
     bitwidth: int | None = None,
-) -> IntPrecisionSpec:
-    """Construct an IntPrecisionSpec from a precision string and/or explicit bitwidth."""
-    if precision is not None and bitwidth is not None:
-        parsed = parse_precision_bitwidth(precision)
-        if parsed != bitwidth:
-            raise TransformError(
-                f"Conflicting precision ({precision!r} -> {parsed}b) and "
-                f"bitwidth ({bitwidth}b)"
-            )
-        return IntPrecisionSpec(ab_bits=bitwidth)
-    if bitwidth is not None:
-        return IntPrecisionSpec(ab_bits=bitwidth)
+    a_bits: int | None = None,
+    b_bits: int | None = None,
+    c_bits: int | None = None,
+) -> PrecisionRequest:
+    """Build a PrecisionRequest from CLI/API precision and bitwidth options."""
+    base_a: int | None = None
+    base_b: int | None = None
+    base_c: int | None = None
+
     if precision is not None:
-        return IntPrecisionSpec(ab_bits=parse_precision_bitwidth(precision))
-    return IntPrecisionSpec(ab_bits=DEFAULT_BITWIDTH)
+        parsed = parse_precision_string(precision)
+        base_a, base_b, base_c = parsed.a_bits, parsed.b_bits, parsed.c_bits
+
+    if bitwidth is not None:
+        if base_a is not None and (base_a != bitwidth or base_b != bitwidth):
+            raise TransformError(
+                f"Conflicting precision ({precision!r}) and --bitwidth ({bitwidth})"
+            )
+        base_a = bitwidth
+        base_b = bitwidth
+
+    if a_bits is not None:
+        if base_a is not None and base_a != a_bits:
+            raise TransformError(f"Conflicting A bitwidth ({base_a} vs {a_bits})")
+        base_a = a_bits
+
+    if b_bits is not None:
+        if base_b is not None and base_b != b_bits:
+            raise TransformError(f"Conflicting B bitwidth ({base_b} vs {b_bits})")
+        base_b = b_bits
+
+    if c_bits is not None:
+        if base_c is not None and base_c != c_bits:
+            raise TransformError(f"Conflicting C bitwidth ({base_c} vs {c_bits})")
+        base_c = c_bits
+
+    if base_a is None and base_b is None:
+        base_a = DEFAULT_AB_BITWIDTH
+        base_b = DEFAULT_AB_BITWIDTH
+    elif base_a is None or base_b is None:
+        raise TransformError(
+            "Specify both --a-bits and --b-bits (or use --bitwidth/-w to set both)"
+        )
+
+    return PrecisionRequest(a_bits=base_a, b_bits=base_b, c_bits=base_c)
 
 
-INT8_SPEC = IntPrecisionSpec(ab_bits=DEFAULT_BITWIDTH)
+def extract_gemm_k(build_dir: Path) -> int:
+    """Read `#define GEMM_K <int>` from host_visible.h inside a build directory."""
+    candidates = [
+        build_dir / "host" / "host_visible.h",
+        build_dir / "benchmark_host" / "host_visible.h",
+    ]
+    for path in candidates:
+        if path.is_file():
+            text = path.read_text(encoding="utf-8")
+            m = re.search(r"(?m)^\s*#\s*define\s+GEMM_K\s+(\d+)\b", text)
+            if m:
+                return int(m.group(1))
+    raise TransformError(
+        f"Could not find `#define GEMM_K <N>` in {build_dir}/host/host_visible.h "
+        f"(needed to auto-compute default C bitwidth)"
+    )
 
 
 def _strip_comments_and_strings(code: str) -> str:
@@ -253,7 +397,14 @@ def _ensure_include(text: str, header: str) -> str:
 
 def _build_vector_typedefs(widths: list[int], spec: IntPrecisionSpec) -> str:
     bitwidths: list[int] = []
-    for bits in (spec.ab_bits, spec.ab_bus_bits, spec.c_bits):
+    for bits in (
+        spec.a_bits,
+        spec.a_bus_bits,
+        spec.b_bits,
+        spec.b_bus_bits,
+        spec.c_bits,
+        spec.c_bus_bits,
+    ):
         if bits not in bitwidths:
             bitwidths.append(bits)
 
@@ -277,7 +428,7 @@ def _build_vector_typedefs(widths: list[int], spec: IntPrecisionSpec) -> str:
 
 def _replace_kernel_decl_types(text: str, spec: IntPrecisionSpec) -> str:
     """Replace stream, vector-port, and on-chip buffer float types in kernel code."""
-    # 1. hls::stream<floatN> [&] fifo_{A|B|C}... -> exact ap_int<W> / ap_int<32> vector
+    # 1. hls::stream<floatN> [&] fifo_{A|B|C}... -> exact ap_int<W> vector
     text = re.sub(
         r"\bhls::stream\s*<\s*float(\d+)\s*>(\s*&?\s*)(fifo_([ABC])\w*)",
         lambda m: (
@@ -335,10 +486,7 @@ def _replace_tmp_fifo_decls(text: str, spec: IntPrecisionSpec) -> str:
 
 
 def _insert_load_narrowing(text: str, spec: IntPrecisionSpec) -> str:
-    """When ab_bits < ab_bus_bits, narrow bus vectors to ap_int<ab_bits> in load_vA/vB."""
-    if not spec.needs_ab_narrowing:
-        return text
-
+    """Narrow off-chip bus vectors to ap_int<a_bits/b_bits> in load_vA/load_vB when needed."""
     func_pattern = re.compile(
         r"(void\s+load_v([AB])\w*\s*\(\s*"
         r"hls::stream<(\w+)>\s*&\s*(fifo_[AB]\w*)\s*,\s*"
@@ -350,6 +498,10 @@ def _insert_load_narrowing(text: str, spec: IntPrecisionSpec) -> str:
 
     def _rewrite_load(match: re.Match[str]) -> str:
         header = match.group(1)
+        matrix = match.group(2)
+        if not spec.needs_bus_narrowing(matrix):
+            return match.group(0)
+
         stream_vec = match.group(3)
         fifo_name = match.group(4)
         bus_vec = match.group(5)
@@ -391,9 +543,66 @@ def _insert_load_narrowing(text: str, spec: IntPrecisionSpec) -> str:
     return func_pattern.sub(_rewrite_load, text)
 
 
+def _insert_store_widening(text: str, spec: IntPrecisionSpec) -> str:
+    """Sign-extend on-chip C vectors to byte-aligned bus vectors in store_vC when needed."""
+    if not spec.needs_c_widening:
+        return text
+
+    func_pattern = re.compile(
+        r"(void\s+store_vC\w*\s*\(\s*"
+        r"hls::stream<(\w+)>\s*&\s*(fifo_C\w*)\s*,\s*"
+        r"(\w+)\s+(vC\w*)\s*\[\s*\d+\s*\]\s*\)\s*\{)"
+        r"(.*?)"
+        r"(\n\})",
+        re.DOTALL,
+    )
+
+    def _rewrite_store(match: re.Match[str]) -> str:
+        header = match.group(1)
+        stream_vec = match.group(2)
+        fifo_name = match.group(3)
+        bus_vec = match.group(4)
+        port_name = match.group(5)
+        body = match.group(6)
+        closing = match.group(7)
+
+        lane_match = re.search(r"_(\d+)$", stream_vec)
+        if not lane_match:
+            raise TransformError(
+                f"Could not determine vector lane count from stream type {stream_vec!r}"
+            )
+        lanes = int(lane_match.group(1))
+
+        read_pattern = re.compile(
+            rf"(?m)^(?P<indent>[ \t]*){re.escape(port_name)}\[(?P<idx>[^\]]+)\]\s*=\s*{re.escape(fifo_name)}\.read\(\s*\)\s*;"
+        )
+
+        def _widen_read(rm: re.Match[str]) -> str:
+            indent = rm.group("indent")
+            idx = rm.group("idx")
+            return (
+                f"{indent}{stream_vec} narrow = {fifo_name}.read();\n"
+                f"{indent}{bus_vec} wide;\n"
+                f"{indent}for (int lane = 0; lane < {lanes}; lane++) {{\n"
+                f"#pragma HLS unroll\n"
+                f"{indent}  wide[lane] = narrow[lane];\n"
+                f"{indent}}}\n"
+                f"{indent}{port_name}[{idx}] = wide;"
+            )
+
+        new_body, count = read_pattern.subn(_widen_read, body, count=1)
+        if count != 1:
+            raise TransformError(
+                f"Could not locate `{port_name}[...] = {fifo_name}.read();` in store function"
+            )
+        return header + new_body + closing
+
+    return func_pattern.sub(_rewrite_store, text)
+
+
 def transform_output_header(
     text: str,
-    spec: IntPrecisionSpec = INT8_SPEC,
+    spec: IntPrecisionSpec,
 ) -> str:
     """Convert Prometheus src/output_2.h from float32 to ap_int types."""
     text = _ensure_include(text, "ap_int.h")
@@ -423,12 +632,13 @@ def transform_output_header(
 
 def transform_kernel_source(
     text: str,
-    spec: IntPrecisionSpec = INT8_SPEC,
+    spec: IntPrecisionSpec,
 ) -> str:
     """Convert Prometheus src/kernel_nlp.cpp from float32 to ap_int types."""
     text = _replace_kernel_decl_types(text, spec)
     text = _replace_tmp_fifo_decls(text, spec)
     text = _insert_load_narrowing(text, spec)
+    text = _insert_store_widening(text, spec)
 
     # Zero initialization in task0_intra: C[i1][j1] = 0.0; -> C[i1][j1] = 0;
     text = re.sub(
@@ -443,14 +653,14 @@ def transform_kernel_source(
 
 def transform_host_visible(
     text: str,
-    spec: IntPrecisionSpec = INT8_SPEC,
+    spec: IntPrecisionSpec,
 ) -> str:
     """Update host_visible.h comments, bitwidth macros, and host dtype aliases."""
     text = re.sub(
         r"//\s*Buffer sizes\s*\(float elements\)",
         (
-            f"// Buffer sizes (elements: A=ap_int<{spec.ab_bits}> [{spec.a_host_scalar}], "
-            f"B=ap_int<{spec.ab_bits}> [{spec.b_host_scalar}], "
+            f"// Buffer sizes (elements: A=ap_int<{spec.a_bits}> [{spec.a_host_scalar}], "
+            f"B=ap_int<{spec.b_bits}> [{spec.b_host_scalar}], "
             f"C=ap_int<{spec.c_bits}> [{spec.c_host_scalar}])"
         ),
         text,
@@ -459,7 +669,8 @@ def transform_host_visible(
 
     if "gemm_a_t" not in text:
         aliases = (
-            f"\n#define GEMM_AB_BITWIDTH {spec.ab_bits}\n"
+            f"\n#define GEMM_A_BITWIDTH {spec.a_bits}\n"
+            f"#define GEMM_B_BITWIDTH {spec.b_bits}\n"
             f"#define GEMM_C_BITWIDTH {spec.c_bits}\n\n"
             f"using gemm_a_t = {spec.a_host_scalar};\n"
             f"using gemm_b_t = {spec.b_host_scalar};\n"
@@ -476,7 +687,7 @@ def transform_host_visible(
 
 def transform_host_gemm_header(
     text: str,
-    spec: IntPrecisionSpec = INT8_SPEC,
+    spec: IntPrecisionSpec,
 ) -> str:
     """Convert host/host_gemm_fpga.h or benchmark_host/host_gemm_fpga.h."""
     text = _ensure_include(text, "cstdint")
@@ -516,8 +727,8 @@ def transform_host_gemm_header(
     text = re.sub(
         r"//\s*Sizes\s*\(in floats\)",
         (
-            f"// Sizes (in elements: A=ap_int<{spec.ab_bits}> [{spec.a_host_scalar}], "
-            f"B=ap_int<{spec.ab_bits}> [{spec.b_host_scalar}], "
+            f"// Sizes (in elements: A=ap_int<{spec.a_bits}> [{spec.a_host_scalar}], "
+            f"B=ap_int<{spec.b_bits}> [{spec.b_host_scalar}], "
             f"C=ap_int<{spec.c_bits}> [{spec.c_host_scalar}])"
         ),
         text,
@@ -529,7 +740,7 @@ def transform_host_gemm_header(
 
 def transform_host_gemm_source(
     text: str,
-    spec: IntPrecisionSpec = INT8_SPEC,
+    spec: IntPrecisionSpec,
 ) -> str:
     """Convert host/host_gemm_fpga.cpp or benchmark_host/host_gemm_fpga.cpp."""
     text = re.sub(
@@ -601,14 +812,32 @@ def transform_host_gemm_source(
     return text
 
 
+def _build_cpu_mac_stmt(spec: IntPrecisionSpec, indent: str) -> str:
+    """Emit UB-free bit-accurate signed ap_int<c_bits> MAC matching FPGA hardware."""
+    lines = [
+        f"{indent}uint64_t acc = static_cast<uint64_t>(static_cast<int64_t>(C[i][j])) +",
+        f"{indent}               static_cast<uint64_t>(static_cast<int64_t>(A[i][k])) *",
+        f"{indent}                   static_cast<uint64_t>(static_cast<int64_t>(B[k][j]));",
+    ]
+    if spec.c_bits < 64:
+        mask = (1 << spec.c_bits) - 1
+        sign_bit = 1 << (spec.c_bits - 1)
+        lines.append(f"{indent}acc &= 0x{mask:x}ULL;")
+        lines.append(f"{indent}if (acc & 0x{sign_bit:x}ULL) acc |= ~0x{mask:x}ULL;")
+    lines.append(
+        f"{indent}C[i][j] = static_cast<{spec.c_host_scalar}>(static_cast<int64_t>(acc));"
+    )
+    return "\n".join(lines)
+
+
 def transform_host_tb(
     text: str,
-    spec: IntPrecisionSpec = INT8_SPEC,
+    spec: IntPrecisionSpec,
 ) -> str:
     """Convert host/tb_gemm.cpp (CPU reference, data layout, and verification)."""
     text = _ensure_include(text, "cstdint")
 
-    # 1. CPU reference kernel_gemm signature & body (wrapping 32-bit math matches ap_int<32>).
+    # 1. CPU reference kernel_gemm signature & body (bit-accurate ap_int<c_bits> math).
     text = re.sub(
         r"\bfloat(\s+)(([ABC])\s*\[)",
         lambda m: f"{spec.host_scalar_for(m.group(3))}{m.group(1)}{m.group(2)}",
@@ -620,13 +849,8 @@ def transform_host_tb(
         text,
     )
     text = re.sub(
-        r"C\[i\]\[j\]\s*\+=\s*A\[i\]\[k\]\s*\*\s*B\[k\]\[j\]\s*;",
-        (
-            "C[i][j] = static_cast<int32_t>("
-            "static_cast<uint32_t>(C[i][j]) + "
-            "static_cast<uint32_t>("
-            "static_cast<int64_t>(A[i][k]) * static_cast<int64_t>(B[k][j])));"
-        ),
+        r"(?m)^(?P<indent>[ \t]*)C\[i\]\[j\]\s*\+=\s*A\[i\]\[k\]\s*\*\s*B\[k\]\[j\]\s*;",
+        lambda m: _build_cpu_mac_stmt(spec, m.group("indent")),
         text,
     )
 
@@ -640,7 +864,7 @@ def transform_host_tb(
     # 3. Temporary scalar variable `float val;` -> `int64_t val;`
     text = re.sub(r"\bfloat(\s+val\s*;)", r"int64_t\g<1>", text)
 
-    # 4. Random initialization within exact signed ap_int<W> range [-2^(W-1), 2^(W-1)-1].
+    # 4. Random initialization within each operand's exact signed ap_int range.
     def _replace_rand_init(match: re.Match[str]) -> str:
         tail = text[match.end() : match.end() + 200]
         mat_match = re.search(r"\b([ABC])_ori\s*\[", tail)
@@ -684,7 +908,7 @@ def transform_host_tb(
 
 def transform_benchmark_tb(
     text: str,
-    spec: IntPrecisionSpec = INT8_SPEC,
+    spec: IntPrecisionSpec,
 ) -> str:
     """Convert benchmark_host/tb_gemm.cpp input pointers and initialization."""
     text = _ensure_include(text, "cstdint")
@@ -731,20 +955,40 @@ def transform_build_dir(
     *,
     precision: str | None = None,
     bitwidth: int | None = None,
+    a_bits: int | None = None,
+    b_bits: int | None = None,
+    c_bits: int | None = None,
+    gemm_k: int | None = None,
+    spec: IntPrecisionSpec | None = None,
     force: bool = False,
-) -> Path:
-    """Convert a Prometheus GEMM build directory from float32 to ap_int<W>/ap_int<32>.
+) -> tuple[Path, IntPrecisionSpec]:
+    """Convert a Prometheus GEMM build directory from float32 to ap_int.
 
-    If `input_dir` and `output_dir` resolve to different locations, `input_dir`
-    is copied to `output_dir` first so the original float32 build is preserved.
-    If they resolve to the same path, files are transformed in place.
+    If `spec` is omitted, builds a PrecisionRequest from (`precision`,
+    `bitwidth`, `a_bits`, `b_bits`, `c_bits`). When `c_bits` is not specified,
+    computes `a_bits + b_bits + 1 + ceil(log2(K))` using `gemm_k` or `GEMM_K`
+    from `host/host_visible.h`.
+
+    Returns `(output_dir, resolved_spec)`.
     """
-    spec = make_precision_spec(precision=precision, bitwidth=bitwidth)
     input_dir = Path(input_dir)
     output_dir = Path(output_dir)
 
     if not input_dir.is_dir():
         raise TransformError(f"Input build directory does not exist: {input_dir}")
+
+    if spec is None:
+        req = make_precision_request(
+            precision=precision,
+            bitwidth=bitwidth,
+            a_bits=a_bits,
+            b_bits=b_bits,
+            c_bits=c_bits,
+        )
+        resolved_k = gemm_k if gemm_k is not None else (
+            extract_gemm_k(input_dir) if req.c_bits is None else None
+        )
+        spec = req.resolve(gemm_k=resolved_k)
 
     in_place = input_dir.resolve() == output_dir.resolve()
     if not in_place:
@@ -773,14 +1017,15 @@ def transform_build_dir(
     _transform_file(output_dir / "benchmark_host" / "host_gemm_fpga.cpp", transform_host_gemm_source, spec, required=False)
     _transform_file(output_dir / "benchmark_host" / "tb_gemm.cpp", transform_benchmark_tb, spec, required=False)
 
-    return output_dir
+    return output_dir, spec
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Convert a Prometheus float32 GEMM build (kernel + host code) to "
-            "HLS ap_int<W> for A/B (1 <= W <= 32) and ap_int<32> for C."
+            "HLS ap_int<a_bits>, ap_int<b_bits>, and ap_int<c_bits>. "
+            "By default, c_bits = a_bits + b_bits + 1 + ceil(log2(K))."
         )
     )
     parser.add_argument(
@@ -804,8 +1049,29 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=None,
         help=(
-            f"Signed ap_int bitwidth W for A and B ({MIN_BITWIDTH}..{MAX_BITWIDTH}, "
-            f"default: {DEFAULT_BITWIDTH}). Output C is always ap_int<{ACCUM_BITWIDTH}>."
+            f"Shorthand setting both A and B to signed ap_int<W> "
+            f"({MIN_BITWIDTH}..{MAX_AB_BITWIDTH}, default: {DEFAULT_AB_BITWIDTH})."
+        ),
+    )
+    parser.add_argument(
+        "--a-bits",
+        type=int,
+        default=None,
+        help=f"Signed ap_int bitwidth for A ({MIN_BITWIDTH}..{MAX_AB_BITWIDTH}).",
+    )
+    parser.add_argument(
+        "--b-bits",
+        type=int,
+        default=None,
+        help=f"Signed ap_int bitwidth for B ({MIN_BITWIDTH}..{MAX_AB_BITWIDTH}).",
+    )
+    parser.add_argument(
+        "--c-bits",
+        type=int,
+        default=None,
+        help=(
+            f"Signed ap_int bitwidth for C ({MIN_BITWIDTH}..{MAX_C_BITWIDTH}). "
+            "Defaults to a_bits + b_bits + 1 + ceil(log2(GEMM_K))."
         ),
     )
     parser.add_argument(
@@ -813,8 +1079,8 @@ def main(argv: list[str] | None = None) -> int:
         type=str,
         default=None,
         help=(
-            "Target integer precision as 'int<W>' or 'ap_int<W>' "
-            f"(e.g. int4, int6, int8, int12, int16; default: {DEFAULT_PRECISION})."
+            "Target integer precision as 'int<W>', 'ap_int<W>', 'a<Wa>_b<Wb>[_c<Wc>]', "
+            "or 'int<Wa>_int<Wb>[_int<Wc>]'."
         ),
     )
     parser.add_argument(
@@ -836,11 +1102,14 @@ def main(argv: list[str] | None = None) -> int:
 
     target_dir = args.input_dir if args.in_place else args.output_dir
     try:
-        spec = make_precision_spec(precision=args.precision, bitwidth=args.bitwidth)
-        result = transform_build_dir(
+        result, spec = transform_build_dir(
             args.input_dir,
             target_dir,
-            bitwidth=spec.ab_bits,
+            precision=args.precision,
+            bitwidth=args.bitwidth,
+            a_bits=args.a_bits,
+            b_bits=args.b_bits,
+            c_bits=args.c_bits,
             force=args.force,
         )
     except (TransformError, OSError) as exc:
@@ -848,8 +1117,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(
-        f"[transform-to-int] converted (A/B=ap_int<{spec.ab_bits}>, "
-        f"C=ap_int<{spec.c_bits}>, host={spec.a_host_scalar}/{spec.c_host_scalar}) -> {result}"
+        f"[transform-to-int] converted ("
+        f"A=ap_int<{spec.a_bits}>/{spec.a_host_scalar}, "
+        f"B=ap_int<{spec.b_bits}>/{spec.b_host_scalar}, "
+        f"C=ap_int<{spec.c_bits}>/{spec.c_host_scalar}) -> {result}"
     )
     return 0
 

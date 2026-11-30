@@ -38,22 +38,22 @@ from pathlib import Path
 
 try:
     from transform_to_int import (
-        ACCUM_BITWIDTH,
-        MAX_BITWIDTH,
+        MAX_AB_BITWIDTH,
+        MAX_C_BITWIDTH,
         MIN_BITWIDTH,
-        IntPrecisionSpec,
+        PrecisionRequest,
         TransformError,
-        make_precision_spec,
+        make_precision_request,
         transform_build_dir,
     )
 except ImportError:
     from dse.transform_to_int import (
-        ACCUM_BITWIDTH,
-        MAX_BITWIDTH,
+        MAX_AB_BITWIDTH,
+        MAX_C_BITWIDTH,
         MIN_BITWIDTH,
-        IntPrecisionSpec,
+        PrecisionRequest,
         TransformError,
-        make_precision_spec,
+        make_precision_request,
         transform_build_dir,
     )
 
@@ -328,15 +328,31 @@ def update_host_testbench(template_host: Path, generated_host: Path) -> None:
 def resolve_precision(
     precision: str | None,
     bitwidth: int | None,
-) -> tuple[str, IntPrecisionSpec | None]:
-    if precision is None and bitwidth is None:
+    a_bits: int | None,
+    b_bits: int | None,
+    c_bits: int | None,
+) -> tuple[str, PrecisionRequest | None]:
+    has_int_flags = any(x is not None for x in (bitwidth, a_bits, b_bits, c_bits))
+    if precision is None and not has_int_flags:
         precision = DEFAULT_PRECISION
     if precision == "float32":
-        if bitwidth is not None:
-            raise TransformError("Cannot combine --precision float32 with --bitwidth")
+        if has_int_flags:
+            raise TransformError(
+                "Cannot combine --precision float32 with integer bitwidth flags"
+            )
         return "float32", None
-    spec = make_precision_spec(precision=precision, bitwidth=bitwidth)
-    return spec.name, spec
+    if precision is None and bitwidth is None and a_bits is None and b_bits is None:
+        raise TransformError(
+            "Specify --a-bits and --b-bits, --bitwidth/-w, or --precision when setting --c-bits"
+        )
+    req = make_precision_request(
+        precision=precision,
+        bitwidth=bitwidth,
+        a_bits=a_bits,
+        b_bits=b_bits,
+        c_bits=c_bits,
+    )
+    return req.label, req
 
 
 def resolve_output_dir(precision_label: str, output_dir: Path | None) -> Path:
@@ -353,8 +369,8 @@ def create_build(
     force: bool,
     *,
     output_root: Path = BUILD_DIR,
-    precision_spec: IntPrecisionSpec | None = None,
-) -> Path:
+    precision_request: PrecisionRequest | None = None,
+) -> tuple[Path, str]:
     name = point_name(point)
     build_dir = output_root / name
 
@@ -382,15 +398,17 @@ def create_build(
         prometheus_output / "src" / "host.cpp",
     )
 
-    if precision_spec is not None:
+    if precision_request is not None:
+        resolved_spec = precision_request.resolve(gemm_k=point[2])
         transform_build_dir(
             build_dir,
             build_dir,
-            bitwidth=precision_spec.ab_bits,
+            spec=resolved_spec,
             force=force,
         )
+        return build_dir, resolved_spec.name
 
-    return build_dir
+    return build_dir, "float32"
 
 
 def main() -> int:
@@ -404,9 +422,10 @@ def main() -> int:
         type=str,
         default=None,
         help=(
-            "Target build precision: 'float32' (default) or signed HLS ap_int "
-            f"as 'int<W>' / 'ap_int<W>' with {MIN_BITWIDTH} <= W <= {MAX_BITWIDTH} "
-            f"(e.g. int4, int6, int8, int12, int16; output C is ap_int<{ACCUM_BITWIDTH}>)."
+            "Target build precision: 'float32' (default) or signed HLS ap_int as "
+            "'int<W>', 'ap_int<W>', 'a<Wa>_b<Wb>[_c<Wc>]', or "
+            "'int<Wa>_int<Wb>[_int<Wc>]'. When C width is omitted, defaults per "
+            "design to a_bits + b_bits + 1 + ceil(log2(K))."
         ),
     )
     parser.add_argument(
@@ -415,8 +434,29 @@ def main() -> int:
         type=int,
         default=None,
         help=(
-            f"Shorthand for --precision int<W>: signed ap_int<W> for A and B "
-            f"({MIN_BITWIDTH}..{MAX_BITWIDTH}) with ap_int<{ACCUM_BITWIDTH}> for C."
+            f"Shorthand setting both A and B to signed ap_int<W> "
+            f"({MIN_BITWIDTH}..{MAX_AB_BITWIDTH})."
+        ),
+    )
+    parser.add_argument(
+        "--a-bits",
+        type=int,
+        default=None,
+        help=f"Signed ap_int bitwidth for A ({MIN_BITWIDTH}..{MAX_AB_BITWIDTH}).",
+    )
+    parser.add_argument(
+        "--b-bits",
+        type=int,
+        default=None,
+        help=f"Signed ap_int bitwidth for B ({MIN_BITWIDTH}..{MAX_AB_BITWIDTH}).",
+    )
+    parser.add_argument(
+        "--c-bits",
+        type=int,
+        default=None,
+        help=(
+            f"Signed ap_int bitwidth for C ({MIN_BITWIDTH}..{MAX_C_BITWIDTH}). "
+            "Defaults per design to a_bits + b_bits + 1 + ceil(log2(K))."
         ),
     )
     parser.add_argument(
@@ -425,7 +465,7 @@ def main() -> int:
         default=None,
         help=(
             "Output root directory for generated builds "
-            "(default: dse/builds for float32, dse/builds_int<W> for integer)."
+            "(default: dse/builds for float32, dse/builds_<precision> for integer)."
         ),
     )
     parser.add_argument(
@@ -457,8 +497,12 @@ def main() -> int:
             parser.error(f"{name} must be positive or None")
 
     try:
-        precision_label, precision_spec = resolve_precision(
-            args.precision, args.bitwidth
+        precision_label, precision_request = resolve_precision(
+            args.precision,
+            args.bitwidth,
+            args.a_bits,
+            args.b_bits,
+            args.c_bits,
         )
     except TransformError as exc:
         parser.error(str(exc))
@@ -475,12 +519,12 @@ def main() -> int:
             generated = run_prometheus(
                 point, args.force, args.reuse_prometheus
             )
-            build = create_build(
+            build, resolved_label = create_build(
                 point,
                 generated,
                 args.force,
                 output_root=output_root,
-                precision_spec=precision_spec,
+                precision_request=precision_request,
             )
         except (DseError, TransformError, OSError, subprocess.CalledProcessError) as exc:
             message = f"{type(exc).__name__}: {exc}"
@@ -520,7 +564,7 @@ def main() -> int:
             fix_permissions(output_root)
 
         succeeded.append(name)
-        print(f"[gemm-dse] created {build}", flush=True)
+        print(f"[gemm-dse] created {build} ({resolved_label})", flush=True)
 
     print(
         f"[gemm-dse] complete: "
