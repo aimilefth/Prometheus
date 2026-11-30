@@ -38,14 +38,22 @@ from pathlib import Path
 
 try:
     from transform_to_int import (
-        SUPPORTED_PRECISIONS as INT_PRECISIONS,
+        ACCUM_BITWIDTH,
+        MAX_BITWIDTH,
+        MIN_BITWIDTH,
+        IntPrecisionSpec,
         TransformError,
+        make_precision_spec,
         transform_build_dir,
     )
 except ImportError:
     from dse.transform_to_int import (
-        SUPPORTED_PRECISIONS as INT_PRECISIONS,
+        ACCUM_BITWIDTH,
+        MAX_BITWIDTH,
+        MIN_BITWIDTH,
+        IntPrecisionSpec,
         TransformError,
+        make_precision_spec,
         transform_build_dir,
     )
 
@@ -317,12 +325,26 @@ def update_host_testbench(template_host: Path, generated_host: Path) -> None:
     template_host.write_text(host_text, encoding="utf-8")
 
 
-def resolve_output_dir(precision: str, output_dir: Path | None) -> Path:
+def resolve_precision(
+    precision: str | None,
+    bitwidth: int | None,
+) -> tuple[str, IntPrecisionSpec | None]:
+    if precision is None and bitwidth is None:
+        precision = DEFAULT_PRECISION
+    if precision == "float32":
+        if bitwidth is not None:
+            raise TransformError("Cannot combine --precision float32 with --bitwidth")
+        return "float32", None
+    spec = make_precision_spec(precision=precision, bitwidth=bitwidth)
+    return spec.name, spec
+
+
+def resolve_output_dir(precision_label: str, output_dir: Path | None) -> Path:
     if output_dir is not None:
         return output_dir
-    if precision == "float32":
+    if precision_label == "float32":
         return BUILD_DIR
-    return DSE_DIR / f"builds_{precision}"
+    return DSE_DIR / f"builds_{precision_label}"
 
 
 def create_build(
@@ -331,7 +353,7 @@ def create_build(
     force: bool,
     *,
     output_root: Path = BUILD_DIR,
-    precision: str = DEFAULT_PRECISION,
+    precision_spec: IntPrecisionSpec | None = None,
 ) -> Path:
     name = point_name(point)
     build_dir = output_root / name
@@ -360,11 +382,11 @@ def create_build(
         prometheus_output / "src" / "host.cpp",
     )
 
-    if precision != "float32":
+    if precision_spec is not None:
         transform_build_dir(
             build_dir,
             build_dir,
-            precision=precision,
+            bitwidth=precision_spec.ab_bits,
             force=force,
         )
 
@@ -379,11 +401,22 @@ def main() -> int:
     parser.add_argument("--force", action="store_true")
     parser.add_argument(
         "--precision",
-        choices=("float32",) + INT_PRECISIONS,
-        default=DEFAULT_PRECISION,
+        type=str,
+        default=None,
         help=(
-            "Target build precision (default: float32). "
-            "Integer precisions convert both kernel and host code via transform_to_int.py."
+            "Target build precision: 'float32' (default) or signed HLS ap_int "
+            f"as 'int<W>' / 'ap_int<W>' with {MIN_BITWIDTH} <= W <= {MAX_BITWIDTH} "
+            f"(e.g. int4, int6, int8, int12, int16; output C is ap_int<{ACCUM_BITWIDTH}>)."
+        ),
+    )
+    parser.add_argument(
+        "-w",
+        "--bitwidth",
+        type=int,
+        default=None,
+        help=(
+            f"Shorthand for --precision int<W>: signed ap_int<W> for A and B "
+            f"({MIN_BITWIDTH}..{MAX_BITWIDTH}) with ap_int<{ACCUM_BITWIDTH}> for C."
         ),
     )
     parser.add_argument(
@@ -392,7 +425,7 @@ def main() -> int:
         default=None,
         help=(
             "Output root directory for generated builds "
-            "(default: dse/builds for float32, dse/builds_<precision> for integer)."
+            "(default: dse/builds for float32, dse/builds_int<W> for integer)."
         ),
     )
     parser.add_argument(
@@ -423,13 +456,20 @@ def main() -> int:
         if value is not None and value <= 0:
             parser.error(f"{name} must be positive or None")
 
-    output_root = resolve_output_dir(args.precision, args.output_dir)
+    try:
+        precision_label, precision_spec = resolve_precision(
+            args.precision, args.bitwidth
+        )
+    except TransformError as exc:
+        parser.error(str(exc))
+
+    output_root = resolve_output_dir(precision_label, args.output_dir)
     succeeded: list[str] = []
     failed: list[tuple[str, str]] = []
 
     for point in dict.fromkeys(GEMM_TRIPLETS):
         name = point_name(point)
-        print(f"[gemm-dse] generating {name} ({args.precision})", flush=True)
+        print(f"[gemm-dse] generating {name} ({precision_label})", flush=True)
 
         try:
             generated = run_prometheus(
@@ -440,7 +480,7 @@ def main() -> int:
                 generated,
                 args.force,
                 output_root=output_root,
-                precision=args.precision,
+                precision_spec=precision_spec,
             )
         except (DseError, TransformError, OSError, subprocess.CalledProcessError) as exc:
             message = f"{type(exc).__name__}: {exc}"

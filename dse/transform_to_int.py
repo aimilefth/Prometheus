@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Transform Prometheus float32 GEMM HLS builds into integer builds.
+"""Transform Prometheus float32 GEMM HLS builds into arbitrary-bitwidth ap_int builds.
 
-Version 1 supports converting float32 designs (A, B, C in float) to:
-  * int8: A = int8_t, B = int8_t, C = int32_t
-
-Converts both:
-  * HLS kernel files: src/output_2.h, src/kernel_nlp.cpp
-  * Host-side files: host/* and benchmark_host/*
+Uses Vitis HLS `<ap_int.h>` signed arbitrary-precision integers:
+  * A and B on-chip (FIFOs, BRAM/URAM buffers, compute): ap_int<W>  (1 <= W <= 32)
+  * C on-chip and off-chip: ap_int<32>
+  * Off-chip m_axi bus ports (vA, vB) and host buffers:
+      smallest byte-aligned power-of-2 container >= W:
+        1..8  bits -> ap_int<8>  on m_axi, int8_t  on host
+        9..16 bits -> ap_int<16> on m_axi, int16_t on host
+       17..32 bits -> ap_int<32> on m_axi, int32_t on host
+    When W < bus width, load_vA/load_vB narrow each lane from ap_int<BUS_W> to
+    ap_int<W> in a fully unrolled loop (zero-cost wire slicing in RTL, II=1).
+    This guarantees legal power-of-2 m_axi port widths (8..512 bits) and exact
+    byte-for-byte layout agreement with XRT host buffers for every W in 1..32.
 
 Can be imported and called from gemm_dse.py or run standalone from the CLI:
-  python3 dse/transform_to_int.py <input_build_dir> <output_build_dir>
-  python3 dse/transform_to_int.py --in-place <build_dir>
+  python3 dse/transform_to_int.py --bitwidth 4 <input_build_dir> <output_build_dir>
+  python3 dse/transform_to_int.py --precision int6 <input_build_dir> <output_build_dir>
+  python3 dse/transform_to_int.py --bitwidth 12 --in-place <build_dir>
 """
 
 from __future__ import annotations
@@ -23,93 +30,187 @@ import shutil
 import sys
 
 
+MIN_BITWIDTH = 1
+MAX_BITWIDTH = 32
+ACCUM_BITWIDTH = 32
+DEFAULT_BITWIDTH = 8
+DEFAULT_PRECISION = f"int{DEFAULT_BITWIDTH}"
+
+_PRECISION_RE = re.compile(r"^(?:ap_)?int(?:<(\d+)>|(\d+))$")
+
+
 class TransformError(RuntimeError):
     """Raised when a build cannot be cleanly transformed to integer types."""
 
 
+def _bus_bitwidth_for(bits: int) -> int:
+    if bits <= 8:
+        return 8
+    if bits <= 16:
+        return 16
+    if bits <= 32:
+        return 32
+    raise TransformError(f"Unsupported bitwidth {bits}; maximum supported is {MAX_BITWIDTH}")
+
+
+def _host_cstdint_for(bus_bits: int) -> str:
+    return {8: "int8_t", 16: "int16_t", 32: "int32_t"}[bus_bits]
+
+
 @dataclass(frozen=True)
 class IntPrecisionSpec:
-    """Target integer data types for GEMM operands A, B and accumulator C."""
+    """Target signed ap_int data types for GEMM operands A, B and accumulator C."""
 
-    name: str
-    a_scalar: str
-    b_scalar: str
-    c_scalar: str
-    a_vec_prefix: str
-    b_vec_prefix: str
-    c_vec_prefix: str
-    a_min: int
-    a_max: int
-    b_min: int
-    b_max: int
+    ab_bits: int
+    c_bits: int = ACCUM_BITWIDTH
 
-    def scalar_for(self, matrix: str) -> str:
-        if matrix == "A":
-            return self.a_scalar
-        if matrix == "B":
-            return self.b_scalar
+    def __post_init__(self) -> None:
+        if not (MIN_BITWIDTH <= self.ab_bits <= MAX_BITWIDTH):
+            raise TransformError(
+                f"Bitwidth for A/B must be in [{MIN_BITWIDTH}, {MAX_BITWIDTH}], "
+                f"got {self.ab_bits}"
+            )
+        if self.c_bits != ACCUM_BITWIDTH:
+            raise TransformError(
+                f"Output C bitwidth is fixed at {ACCUM_BITWIDTH}, got {self.c_bits}"
+            )
+
+    @property
+    def name(self) -> str:
+        return f"int{self.ab_bits}"
+
+    @property
+    def ab_bus_bits(self) -> int:
+        return _bus_bitwidth_for(self.ab_bits)
+
+    @property
+    def c_bus_bits(self) -> int:
+        return _bus_bitwidth_for(self.c_bits)
+
+    @property
+    def needs_ab_narrowing(self) -> bool:
+        return self.ab_bits != self.ab_bus_bits
+
+    # Kernel (HLS) scalar types using ap_int<W>
+    @property
+    def a_kernel_scalar(self) -> str:
+        return f"ap_int<{self.ab_bits}>"
+
+    @property
+    def b_kernel_scalar(self) -> str:
+        return f"ap_int<{self.ab_bits}>"
+
+    @property
+    def c_kernel_scalar(self) -> str:
+        return f"ap_int<{self.c_bits}>"
+
+    # Host (standard C++ <cstdint>) storage types matching m_axi bus container width
+    @property
+    def a_host_scalar(self) -> str:
+        return _host_cstdint_for(self.ab_bus_bits)
+
+    @property
+    def b_host_scalar(self) -> str:
+        return _host_cstdint_for(self.ab_bus_bits)
+
+    @property
+    def c_host_scalar(self) -> str:
+        return _host_cstdint_for(self.c_bus_bits)
+
+    @property
+    def ab_min(self) -> int:
+        return -(1 << (self.ab_bits - 1))
+
+    @property
+    def ab_max(self) -> int:
+        return (1 << (self.ab_bits - 1)) - 1
+
+    def kernel_scalar_for(self, matrix: str) -> str:
+        if matrix in ("A", "B"):
+            return f"ap_int<{self.ab_bits}>"
         if matrix == "C":
-            return self.c_scalar
+            return f"ap_int<{self.c_bits}>"
         raise TransformError(f"Unknown matrix identifier: {matrix!r}")
 
-    def vec_for(self, matrix: str, width: str | int) -> str:
-        if matrix == "A":
-            prefix = self.a_vec_prefix
-        elif matrix == "B":
-            prefix = self.b_vec_prefix
-        elif matrix == "C":
-            prefix = self.c_vec_prefix
-        else:
+    def host_scalar_for(self, matrix: str) -> str:
+        if matrix in ("A", "B"):
+            return self.a_host_scalar
+        if matrix == "C":
+            return self.c_host_scalar
+        raise TransformError(f"Unknown matrix identifier: {matrix!r}")
+
+    def stream_vec_for(self, matrix: str, width: str | int) -> str:
+        """Vector typedef name for on-chip HLS streams / tmp_fifo."""
+        bits = self.ab_bits if matrix in ("A", "B") else self.c_bits
+        if matrix not in ("A", "B", "C"):
             raise TransformError(f"Unknown matrix identifier: {matrix!r}")
-        return f"{prefix}{width}"
+        return f"ap_int{bits}_{width}"
+
+    def bus_vec_for(self, matrix: str, width: str | int) -> str:
+        """Vector typedef name for off-chip m_axi array ports (vA, vB, vC)."""
+        bits = self.ab_bus_bits if matrix in ("A", "B") else self.c_bus_bits
+        if matrix not in ("A", "B", "C"):
+            raise TransformError(f"Unknown matrix identifier: {matrix!r}")
+        return f"ap_int{bits}_{width}"
 
     def rand_expr_for(self, matrix: str, *, std_prefix: bool = False) -> str:
-        rand_fn = "std::rand()" if std_prefix else "rand()"
-        if matrix == "A":
-            lo, hi = self.a_min, self.a_max
-        elif matrix == "B":
-            lo, hi = self.b_min, self.b_max
-        elif matrix == "C":
-            lo, hi = self.a_min, self.a_max
-        else:
+        """C++ expression yielding a random signed integer in [ab_min, ab_max]."""
+        if matrix not in ("A", "B", "C"):
             raise TransformError(f"Unknown matrix identifier: {matrix!r}")
-        span = hi - lo + 1
-        if lo == 0:
-            return f"({rand_fn} % {span})"
-        if lo < 0:
-            return f"(({rand_fn} % {span}) - {-lo})"
-        return f"(({rand_fn} % {span}) + {lo})"
+        rand_fn = "std::rand()" if std_prefix else "rand()"
+        bits = self.ab_bits
+        if bits <= 15:
+            span = 1 << bits
+            half = 1 << (bits - 1)
+            return f"(({rand_fn} % {span}) - {half})"
+        mask = (1 << bits) - 1
+        half = 1 << (bits - 1)
+        return (
+            f"(static_cast<int64_t>("
+            f"((static_cast<uint64_t>({rand_fn}) << 31) ^ static_cast<uint64_t>({rand_fn}))"
+            f" & 0x{mask:x}ULL) - {half}LL)"
+        )
 
 
-INT8_SPEC = IntPrecisionSpec(
-    name="int8",
-    a_scalar="int8_t",
-    b_scalar="int8_t",
-    c_scalar="int32_t",
-    a_vec_prefix="int8_",
-    b_vec_prefix="int8_",
-    c_vec_prefix="int32_",
-    a_min=-128,
-    a_max=127,
-    b_min=-128,
-    b_max=127,
-)
-
-PRECISION_SPECS: dict[str, IntPrecisionSpec] = {
-    INT8_SPEC.name: INT8_SPEC,
-}
-SUPPORTED_PRECISIONS: tuple[str, ...] = tuple(PRECISION_SPECS.keys())
-DEFAULT_PRECISION = INT8_SPEC.name
-
-
-def get_precision_spec(precision: str) -> IntPrecisionSpec:
-    try:
-        return PRECISION_SPECS[precision]
-    except KeyError as exc:
-        valid = ", ".join(SUPPORTED_PRECISIONS)
+def parse_precision_bitwidth(precision: str) -> int:
+    """Parse precision strings like 'int4', 'int8', 'ap_int6', 'ap_int<12>'."""
+    match = _PRECISION_RE.match(precision.strip())
+    if not match:
         raise TransformError(
-            f"Unsupported integer precision {precision!r}; expected one of: {valid}"
-        ) from exc
+            f"Unsupported integer precision {precision!r}; "
+            f"expected 'int<W>' or 'ap_int<W>' with {MIN_BITWIDTH} <= W <= {MAX_BITWIDTH} "
+            f"(e.g. int4, int6, int8, int12, int16)"
+        )
+    bits = int(match.group(1) or match.group(2))
+    if not (MIN_BITWIDTH <= bits <= MAX_BITWIDTH):
+        raise TransformError(
+            f"Bitwidth {bits} out of supported range [{MIN_BITWIDTH}, {MAX_BITWIDTH}]"
+        )
+    return bits
+
+
+def make_precision_spec(
+    *,
+    precision: str | None = None,
+    bitwidth: int | None = None,
+) -> IntPrecisionSpec:
+    """Construct an IntPrecisionSpec from a precision string and/or explicit bitwidth."""
+    if precision is not None and bitwidth is not None:
+        parsed = parse_precision_bitwidth(precision)
+        if parsed != bitwidth:
+            raise TransformError(
+                f"Conflicting precision ({precision!r} -> {parsed}b) and "
+                f"bitwidth ({bitwidth}b)"
+            )
+        return IntPrecisionSpec(ab_bits=bitwidth)
+    if bitwidth is not None:
+        return IntPrecisionSpec(ab_bits=bitwidth)
+    if precision is not None:
+        return IntPrecisionSpec(ab_bits=parse_precision_bitwidth(precision))
+    return IntPrecisionSpec(ab_bits=DEFAULT_BITWIDTH)
+
+
+INT8_SPEC = IntPrecisionSpec(ab_bits=DEFAULT_BITWIDTH)
 
 
 def _strip_comments_and_strings(code: str) -> str:
@@ -151,19 +252,23 @@ def _ensure_include(text: str, header: str) -> str:
 
 
 def _build_vector_typedefs(widths: list[int], spec: IntPrecisionSpec) -> str:
-    groups: list[tuple[str, str]] = []
-    for scalar, prefix in (
-        (spec.a_scalar, spec.a_vec_prefix),
-        (spec.b_scalar, spec.b_vec_prefix),
-        (spec.c_scalar, spec.c_vec_prefix),
-    ):
-        if (scalar, prefix) not in groups:
-            groups.append((scalar, prefix))
+    bitwidths: list[int] = []
+    for bits in (spec.ab_bits, spec.ab_bus_bits, spec.c_bits):
+        if bits not in bitwidths:
+            bitwidths.append(bits)
 
-    blocks: list[str] = []
-    for scalar, prefix in groups:
+    scalar_aliases = "\n".join(
+        [
+            f"typedef {spec.a_kernel_scalar} data_a_t;",
+            f"typedef {spec.b_kernel_scalar} data_b_t;",
+            f"typedef {spec.c_kernel_scalar} data_c_t;",
+        ]
+    )
+
+    blocks: list[str] = [scalar_aliases]
+    for bits in bitwidths:
         lines = [
-            f"typedef hls::vector<{scalar}, {width}> {prefix}{width};"
+            f"typedef hls::vector<ap_int<{bits}>, {width}> ap_int{bits}_{width};"
             for width in widths
         ]
         blocks.append("\n".join(lines))
@@ -172,27 +277,27 @@ def _build_vector_typedefs(widths: list[int], spec: IntPrecisionSpec) -> str:
 
 def _replace_kernel_decl_types(text: str, spec: IntPrecisionSpec) -> str:
     """Replace stream, vector-port, and on-chip buffer float types in kernel code."""
-    # 1. hls::stream<floatN> [&] fifo_{A|B|C}...
+    # 1. hls::stream<floatN> [&] fifo_{A|B|C}... -> exact ap_int<W> / ap_int<32> vector
     text = re.sub(
         r"\bhls::stream\s*<\s*float(\d+)\s*>(\s*&?\s*)(fifo_([ABC])\w*)",
         lambda m: (
-            f"hls::stream<{spec.vec_for(m.group(4), m.group(1))}>"
+            f"hls::stream<{spec.stream_vec_for(m.group(4), m.group(1))}>"
             f"{m.group(2)}{m.group(3)}"
         ),
         text,
     )
 
-    # 2. Vector port arguments: floatN v{A|B|C}...
+    # 2. Vector port arguments: floatN v{A|B|C}... -> byte-aligned ap_int<BUS_W> vector
     text = re.sub(
         r"\bfloat(\d+)(\s+(?:\*\s*)?)(v([ABC])\w*)(?=\s*(?:\[|[,;\)]))",
-        lambda m: f"{spec.vec_for(m.group(4), m.group(1))}{m.group(2)}{m.group(3)}",
+        lambda m: f"{spec.bus_vec_for(m.group(4), m.group(1))}{m.group(2)}{m.group(3)}",
         text,
     )
 
     # 3. Scalar on-chip buffer declarations and parameters: float {A|B|C}[_k][...]
     text = re.sub(
         r"\bfloat(\s+)(([ABC])(?:_\d+)?\s*\[)",
-        lambda m: f"{spec.scalar_for(m.group(3))}{m.group(1)}{m.group(2)}",
+        lambda m: f"{spec.kernel_scalar_for(m.group(3))}{m.group(1)}{m.group(2)}",
         text,
     )
 
@@ -204,7 +309,7 @@ def _replace_tmp_fifo_decls(text: str, spec: IntPrecisionSpec) -> str:
     # Case 1: floatN var = fifo_{A|B|C}...read();
     text = re.sub(
         r"\bfloat(\d+)(\s+\w+\s*=\s*fifo_([ABC])\w*\s*\.\s*read\s*\()",
-        lambda m: f"{spec.vec_for(m.group(3), m.group(1))}{m.group(2)}",
+        lambda m: f"{spec.stream_vec_for(m.group(3), m.group(1))}{m.group(2)}",
         text,
     )
 
@@ -214,7 +319,6 @@ def _replace_tmp_fifo_decls(text: str, spec: IntPrecisionSpec) -> str:
         ws = match.group(2)
         var_name = match.group(3)
         tail = text[match.end() :]
-        # Restrict lookahead to the enclosing function body.
         func_end = tail.find("\n}\n")
         window = tail[:func_end] if func_end != -1 else tail
         write_match = re.search(
@@ -223,19 +327,76 @@ def _replace_tmp_fifo_decls(text: str, spec: IntPrecisionSpec) -> str:
         )
         if write_match:
             matrix = write_match.group(1)
-            return f"{spec.vec_for(matrix, width)}{ws}{var_name};"
+            return f"{spec.stream_vec_for(matrix, width)}{ws}{var_name};"
         return match.group(0)
 
     text = re.sub(r"\bfloat(\d+)(\s+)(\w+)\s*;", _replace_uninit_tmp, text)
     return text
 
 
+def _insert_load_narrowing(text: str, spec: IntPrecisionSpec) -> str:
+    """When ab_bits < ab_bus_bits, narrow bus vectors to ap_int<ab_bits> in load_vA/vB."""
+    if not spec.needs_ab_narrowing:
+        return text
+
+    func_pattern = re.compile(
+        r"(void\s+load_v([AB])\w*\s*\(\s*"
+        r"hls::stream<(\w+)>\s*&\s*(fifo_[AB]\w*)\s*,\s*"
+        r"(\w+)\s+(v[AB]\w*)\s*\[\s*\d+\s*\]\s*\)\s*\{)"
+        r"(.*?)"
+        r"(\n\})",
+        re.DOTALL,
+    )
+
+    def _rewrite_load(match: re.Match[str]) -> str:
+        header = match.group(1)
+        stream_vec = match.group(3)
+        fifo_name = match.group(4)
+        bus_vec = match.group(5)
+        port_name = match.group(6)
+        body = match.group(7)
+        closing = match.group(8)
+
+        lane_match = re.search(r"_(\d+)$", stream_vec)
+        if not lane_match:
+            raise TransformError(
+                f"Could not determine vector lane count from stream type {stream_vec!r}"
+            )
+        lanes = int(lane_match.group(1))
+
+        write_pattern = re.compile(
+            rf"(?m)^(?P<indent>[ \t]*){re.escape(fifo_name)}\.write\(\s*{re.escape(port_name)}\[(?P<idx>[^\]]+)\]\s*\)\s*;"
+        )
+
+        def _narrow_write(wm: re.Match[str]) -> str:
+            indent = wm.group("indent")
+            idx = wm.group("idx")
+            return (
+                f"{indent}{bus_vec} raw = {port_name}[{idx}];\n"
+                f"{indent}{stream_vec} narrow;\n"
+                f"{indent}for (int lane = 0; lane < {lanes}; lane++) {{\n"
+                f"#pragma HLS unroll\n"
+                f"{indent}  narrow[lane] = raw[lane];\n"
+                f"{indent}}}\n"
+                f"{indent}{fifo_name}.write(narrow);"
+            )
+
+        new_body, count = write_pattern.subn(_narrow_write, body, count=1)
+        if count != 1:
+            raise TransformError(
+                f"Could not locate `{fifo_name}.write({port_name}[...])` in load function"
+            )
+        return header + new_body + closing
+
+    return func_pattern.sub(_rewrite_load, text)
+
+
 def transform_output_header(
     text: str,
     spec: IntPrecisionSpec = INT8_SPEC,
 ) -> str:
-    """Convert Prometheus src/output_2.h from float32 to integer types."""
-    text = _ensure_include(text, "cstdint")
+    """Convert Prometheus src/output_2.h from float32 to ap_int types."""
+    text = _ensure_include(text, "ap_int.h")
 
     typedef_pattern = re.compile(
         r"(?m)(?:^[ \t]*typedef\s+hls::vector\s*<\s*float\s*,\s*\d+\s*>\s*float\d+\s*;[ \t]*\n?)+"
@@ -264,9 +425,10 @@ def transform_kernel_source(
     text: str,
     spec: IntPrecisionSpec = INT8_SPEC,
 ) -> str:
-    """Convert Prometheus src/kernel_nlp.cpp from float32 to integer types."""
+    """Convert Prometheus src/kernel_nlp.cpp from float32 to ap_int types."""
     text = _replace_kernel_decl_types(text, spec)
     text = _replace_tmp_fifo_decls(text, spec)
+    text = _insert_load_narrowing(text, spec)
 
     # Zero initialization in task0_intra: C[i1][j1] = 0.0; -> C[i1][j1] = 0;
     text = re.sub(
@@ -283,21 +445,27 @@ def transform_host_visible(
     text: str,
     spec: IntPrecisionSpec = INT8_SPEC,
 ) -> str:
-    """Update host_visible.h comments and add integer dtype aliases."""
+    """Update host_visible.h comments, bitwidth macros, and host dtype aliases."""
     text = re.sub(
         r"//\s*Buffer sizes\s*\(float elements\)",
-        f"// Buffer sizes (elements: A={spec.a_scalar}, B={spec.b_scalar}, C={spec.c_scalar})",
+        (
+            f"// Buffer sizes (elements: A=ap_int<{spec.ab_bits}> [{spec.a_host_scalar}], "
+            f"B=ap_int<{spec.ab_bits}> [{spec.b_host_scalar}], "
+            f"C=ap_int<{spec.c_bits}> [{spec.c_host_scalar}])"
+        ),
         text,
     )
     text = _ensure_include(text, "cstdint")
 
     if "gemm_a_t" not in text:
         aliases = (
-            f"\nusing gemm_a_t = {spec.a_scalar};\n"
-            f"using gemm_b_t = {spec.b_scalar};\n"
-            f"using gemm_c_t = {spec.c_scalar};\n"
+            f"\n#define GEMM_AB_BITWIDTH {spec.ab_bits}\n"
+            f"#define GEMM_C_BITWIDTH {spec.c_bits}\n\n"
+            f"using gemm_a_t = {spec.a_host_scalar};\n"
+            f"using gemm_b_t = {spec.b_host_scalar};\n"
+            f"using gemm_c_t = {spec.c_host_scalar};\n"
         )
-        m = re.search(r"(?m)^\s*#\s*include\s*<cstdint>\s*$", text)
+        m = re.search(r"(?m)^[ \t]*#\s*include\s*<cstdint>[ \t]*$", text)
         if m:
             text = text[: m.end()] + "\n" + aliases + text[m.end() :]
         else:
@@ -315,39 +483,43 @@ def transform_host_gemm_header(
 
     text = re.sub(
         r"\bfloat\s*\*\s*get_inA_ptr\s*\(\s*\)",
-        f"{spec.a_scalar}* get_inA_ptr()",
+        f"{spec.a_host_scalar}* get_inA_ptr()",
         text,
     )
     text = re.sub(
         r"\bfloat\s*\*\s*get_inB_ptr\s*\(\s*\)",
-        f"{spec.b_scalar}* get_inB_ptr()",
+        f"{spec.b_host_scalar}* get_inB_ptr()",
         text,
     )
     text = re.sub(
         r"\bfloat\s*\*\s*get_outC_ptr\s*\(\s*\)",
-        f"{spec.c_scalar}* get_outC_ptr()",
+        f"{spec.c_host_scalar}* get_outC_ptr()",
         text,
     )
 
     text = re.sub(
         r"\bfloat\s*\*\s*inA_host_ptr\b",
-        f"{spec.a_scalar}* inA_host_ptr",
+        f"{spec.a_host_scalar}* inA_host_ptr",
         text,
     )
     text = re.sub(
         r"\bfloat\s*\*\s*inB_host_ptr\b",
-        f"{spec.b_scalar}* inB_host_ptr",
+        f"{spec.b_host_scalar}* inB_host_ptr",
         text,
     )
     text = re.sub(
         r"\bfloat\s*\*\s*outC_host_ptr\b",
-        f"{spec.c_scalar}* outC_host_ptr",
+        f"{spec.c_host_scalar}* outC_host_ptr",
         text,
     )
 
     text = re.sub(
         r"//\s*Sizes\s*\(in floats\)",
-        f"// Sizes (in elements: A={spec.a_scalar}, B={spec.b_scalar}, C={spec.c_scalar})",
+        (
+            f"// Sizes (in elements: A=ap_int<{spec.ab_bits}> [{spec.a_host_scalar}], "
+            f"B=ap_int<{spec.ab_bits}> [{spec.b_host_scalar}], "
+            f"C=ap_int<{spec.c_bits}> [{spec.c_host_scalar}])"
+        ),
         text,
     )
 
@@ -362,33 +534,33 @@ def transform_host_gemm_source(
     """Convert host/host_gemm_fpga.cpp or benchmark_host/host_gemm_fpga.cpp."""
     text = re.sub(
         r"(A_BYTES\s*=\s*A_ELEMS\s*\*\s*sizeof\s*\()\s*float\s*(\))",
-        rf"\g<1>{spec.a_scalar}\g<2>",
+        rf"\g<1>{spec.a_host_scalar}\g<2>",
         text,
     )
     text = re.sub(
         r"(B_BYTES\s*=\s*B_ELEMS\s*\*\s*sizeof\s*\()\s*float\s*(\))",
-        rf"\g<1>{spec.b_scalar}\g<2>",
+        rf"\g<1>{spec.b_host_scalar}\g<2>",
         text,
     )
     text = re.sub(
         r"(C_BYTES\s*=\s*C_ELEMS\s*\*\s*sizeof\s*\()\s*float\s*(\))",
-        rf"\g<1>{spec.c_scalar}\g<2>",
+        rf"\g<1>{spec.c_host_scalar}\g<2>",
         text,
     )
 
     text = re.sub(
         r"(inA_bo\.map<\s*)float\s*\*\s*(>)",
-        rf"\g<1>{spec.a_scalar}*\g<2>",
+        rf"\g<1>{spec.a_host_scalar}*\g<2>",
         text,
     )
     text = re.sub(
         r"(inB_bo\.map<\s*)float\s*\*\s*(>)",
-        rf"\g<1>{spec.b_scalar}*\g<2>",
+        rf"\g<1>{spec.b_host_scalar}*\g<2>",
         text,
     )
     text = re.sub(
         r"(outC_bo\.map<\s*)float\s*\*\s*(>)",
-        rf"\g<1>{spec.c_scalar}*\g<2>",
+        rf"\g<1>{spec.c_host_scalar}*\g<2>",
         text,
     )
 
@@ -411,17 +583,17 @@ def transform_host_gemm_source(
 
     text = re.sub(
         r"\bfloat\s*\*\s*(FPGA_GEMM::get_inA_ptr\s*\(\s*\))",
-        rf"{spec.a_scalar}* \g<1>",
+        rf"{spec.a_host_scalar}* \g<1>",
         text,
     )
     text = re.sub(
         r"\bfloat\s*\*\s*(FPGA_GEMM::get_inB_ptr\s*\(\s*\))",
-        rf"{spec.b_scalar}* \g<1>",
+        rf"{spec.b_host_scalar}* \g<1>",
         text,
     )
     text = re.sub(
         r"\bfloat\s*\*\s*(FPGA_GEMM::get_outC_ptr\s*\(\s*\))",
-        rf"{spec.c_scalar}* \g<1>",
+        rf"{spec.c_host_scalar}* \g<1>",
         text,
     )
 
@@ -436,10 +608,10 @@ def transform_host_tb(
     """Convert host/tb_gemm.cpp (CPU reference, data layout, and verification)."""
     text = _ensure_include(text, "cstdint")
 
-    # 1. CPU reference kernel_gemm signature & body.
+    # 1. CPU reference kernel_gemm signature & body (wrapping 32-bit math matches ap_int<32>).
     text = re.sub(
         r"\bfloat(\s+)(([ABC])\s*\[)",
-        lambda m: f"{spec.scalar_for(m.group(3))}{m.group(1)}{m.group(2)}",
+        lambda m: f"{spec.host_scalar_for(m.group(3))}{m.group(1)}{m.group(2)}",
         text,
     )
     text = re.sub(
@@ -450,8 +622,10 @@ def transform_host_tb(
     text = re.sub(
         r"C\[i\]\[j\]\s*\+=\s*A\[i\]\[k\]\s*\*\s*B\[k\]\[j\]\s*;",
         (
-            f"C[i][j] += static_cast<{spec.c_scalar}>(A[i][k]) "
-            f"* static_cast<{spec.c_scalar}>(B[k][j]);"
+            "C[i][j] = static_cast<int32_t>("
+            "static_cast<uint32_t>(C[i][j]) + "
+            "static_cast<uint32_t>("
+            "static_cast<int64_t>(A[i][k]) * static_cast<int64_t>(B[k][j])));"
         ),
         text,
     )
@@ -459,15 +633,14 @@ def transform_host_tb(
     # 2. Data-layout array declarations: A_ori, A_new_0, A_new_before_trans_0, etc.
     text = re.sub(
         r"\bfloat(\s+)(([ABC])_(?:ori|new(?:_before_trans)?_\d+)\s*\[)",
-        lambda m: f"{spec.scalar_for(m.group(3))}{m.group(1)}{m.group(2)}",
+        lambda m: f"{spec.host_scalar_for(m.group(3))}{m.group(1)}{m.group(2)}",
         text,
     )
 
-    # 3. Temporary scalar variable `float val;` -> `int32_t val;`
-    text = re.sub(r"\bfloat(\s+val\s*;)", rf"{spec.c_scalar}\g<1>", text)
+    # 3. Temporary scalar variable `float val;` -> `int64_t val;`
+    text = re.sub(r"\bfloat(\s+val\s*;)", r"int64_t\g<1>", text)
 
-    # 4. Random initialization: replace `val = ((float)rand() / RAND_MAX);`
-    #    using the matrix being initialized immediately below it.
+    # 4. Random initialization within exact signed ap_int<W> range [-2^(W-1), 2^(W-1)-1].
     def _replace_rand_init(match: re.Match[str]) -> str:
         tail = text[match.end() : match.end() + 200]
         mat_match = re.search(r"\b([ABC])_ori\s*\[", tail)
@@ -480,10 +653,10 @@ def transform_host_tb(
         text,
     )
 
-    # Cast `val` when storing into A or B buffers to avoid narrowing warnings.
+    # Cast `val` when storing into A, B, or C buffers to avoid narrowing warnings.
     text = re.sub(
-        r"(\b([AB])_(?:ori(?:\[[^\]]+\]){2}|new(?:_before_trans)?_\d+\[[^\]]+\])\s*=\s*)val\s*;",
-        lambda m: f"{m.group(1)}static_cast<{spec.scalar_for(m.group(2))}>(val);",
+        r"(\b([ABC])_(?:ori(?:\[[^\]]+\]){2}|new(?:_before_trans)?_\d+\[[^\]]+\])\s*=\s*)val\s*;",
+        lambda m: f"{m.group(1)}static_cast<{spec.host_scalar_for(m.group(2))}>(val);",
         text,
     )
 
@@ -518,22 +691,22 @@ def transform_benchmark_tb(
 
     text = re.sub(
         r"\bfloat\s*\*\s*(inA\s*=\s*fpga\.get_inA_ptr\s*\(\s*\)\s*;)",
-        rf"{spec.a_scalar}* \g<1>",
+        rf"{spec.a_host_scalar}* \g<1>",
         text,
     )
     text = re.sub(
         r"\bfloat\s*\*\s*(inB\s*=\s*fpga\.get_inB_ptr\s*\(\s*\)\s*;)",
-        rf"{spec.b_scalar}* \g<1>",
+        rf"{spec.b_host_scalar}* \g<1>",
         text,
     )
     text = re.sub(
         r"(inA\[i\]\s*=\s*)\(\s*float\s*\)\s*std::rand\s*\(\s*\)\s*/\s*RAND_MAX\s*;",
-        rf"\g<1>static_cast<{spec.a_scalar}>({spec.rand_expr_for('A', std_prefix=True)});",
+        rf"\g<1>static_cast<{spec.a_host_scalar}>({spec.rand_expr_for('A', std_prefix=True)});",
         text,
     )
     text = re.sub(
         r"(inB\[i\]\s*=\s*)\(\s*float\s*\)\s*std::rand\s*\(\s*\)\s*/\s*RAND_MAX\s*;",
-        rf"\g<1>static_cast<{spec.b_scalar}>({spec.rand_expr_for('B', std_prefix=True)});",
+        rf"\g<1>static_cast<{spec.b_host_scalar}>({spec.rand_expr_for('B', std_prefix=True)});",
         text,
     )
 
@@ -556,16 +729,17 @@ def transform_build_dir(
     input_dir: Path,
     output_dir: Path,
     *,
-    precision: str = DEFAULT_PRECISION,
+    precision: str | None = None,
+    bitwidth: int | None = None,
     force: bool = False,
 ) -> Path:
-    """Convert a Prometheus GEMM build directory from float32 to integer.
+    """Convert a Prometheus GEMM build directory from float32 to ap_int<W>/ap_int<32>.
 
     If `input_dir` and `output_dir` resolve to different locations, `input_dir`
     is copied to `output_dir` first so the original float32 build is preserved.
     If they resolve to the same path, files are transformed in place.
     """
-    spec = get_precision_spec(precision)
+    spec = make_precision_spec(precision=precision, bitwidth=bitwidth)
     input_dir = Path(input_dir)
     output_dir = Path(output_dir)
 
@@ -605,8 +779,8 @@ def transform_build_dir(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Convert a Prometheus float32 GEMM build (kernel + host code) "
-            "to an integer implementation (default: int8 A/B, int32 C)."
+            "Convert a Prometheus float32 GEMM build (kernel + host code) to "
+            "HLS ap_int<W> for A/B (1 <= W <= 32) and ap_int<32> for C."
         )
     )
     parser.add_argument(
@@ -625,10 +799,23 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "-w",
+        "--bitwidth",
+        type=int,
+        default=None,
+        help=(
+            f"Signed ap_int bitwidth W for A and B ({MIN_BITWIDTH}..{MAX_BITWIDTH}, "
+            f"default: {DEFAULT_BITWIDTH}). Output C is always ap_int<{ACCUM_BITWIDTH}>."
+        ),
+    )
+    parser.add_argument(
         "--precision",
-        choices=SUPPORTED_PRECISIONS,
-        default=DEFAULT_PRECISION,
-        help="Target integer precision (default: int8 -> A:int8_t, B:int8_t, C:int32_t).",
+        type=str,
+        default=None,
+        help=(
+            "Target integer precision as 'int<W>' or 'ap_int<W>' "
+            f"(e.g. int4, int6, int8, int12, int16; default: {DEFAULT_PRECISION})."
+        ),
     )
     parser.add_argument(
         "--in-place",
@@ -649,17 +836,21 @@ def main(argv: list[str] | None = None) -> int:
 
     target_dir = args.input_dir if args.in_place else args.output_dir
     try:
+        spec = make_precision_spec(precision=args.precision, bitwidth=args.bitwidth)
         result = transform_build_dir(
             args.input_dir,
             target_dir,
-            precision=args.precision,
+            bitwidth=spec.ab_bits,
             force=args.force,
         )
     except (TransformError, OSError) as exc:
         print(f"[transform-to-int] ERROR: {exc}", file=sys.stderr)
         return 1
 
-    print(f"[transform-to-int] converted ({args.precision}) -> {result}")
+    print(
+        f"[transform-to-int] converted (A/B=ap_int<{spec.ab_bits}>, "
+        f"C=ap_int<{spec.c_bits}>, host={spec.a_host_scalar}/{spec.c_host_scalar}) -> {result}"
+    )
     return 0
 
 
