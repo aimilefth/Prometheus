@@ -367,19 +367,25 @@ class CSIM:
         return string
 
     def extract_name(self, string):
-        string = string.replace("float16", "").replace("float8", "").replace("float4", "").replace("float2", "").replace("float1", "").replace("float", "").replace("int", "").replace("void", "").replace(" ", "")
+        string = string.replace("float64", "").replace("float32", "").replace("float16", "").replace("float8", "").replace("float4", "").replace("float2", "").replace("float1", "").replace("float", "").replace("int", "").replace("void", "").replace(" ", "")
         return string.split("[")[0]
     
     def extract_data_type(self, string):
         #FIXME 
-        if "float2" in string:
-            return "float2"
-        elif "float4" in string:
-            return "float4"
-        elif "float8" in string:
-            return "float8"
+        if "float64" in string:
+            return "float64"
+        elif "float32" in string:
+            return "float32"
         elif "float16" in string:
             return "float16"
+        elif "float8" in string:
+            return "float8"
+        elif "float4" in string:
+            return "float4"
+        elif "float2" in string:
+            return "float2"
+        elif "float1" in string:
+            return "float1"
         elif "float" in string:
             return "float"
         if "int" in string:

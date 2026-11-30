@@ -418,9 +418,11 @@ def _build_vector_typedefs(widths: list[int], spec: IntPrecisionSpec) -> str:
 
     blocks: list[str] = [scalar_aliases]
     for bits in bitwidths:
+        bus_bits = _bus_bitwidth_for(bits)
+        valid_widths = [w for w in widths if bus_bits * w <= 1024]
         lines = [
             f"typedef hls::vector<ap_int<{bits}>, {width}> ap_int{bits}_{width};"
-            for width in widths
+            for width in valid_widths
         ]
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)

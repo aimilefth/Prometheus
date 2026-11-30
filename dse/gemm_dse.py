@@ -211,13 +211,16 @@ def run_prometheus(
     point: tuple[int, int, int],
     force: bool,
     reuse: bool,
+    *,
+    prometheus_root: Path = PROMETHEUS_OUTPUT_DIR,
+    precision_request: PrecisionRequest | None = None,
 ) -> Path:
     name = point_name(point)
     input_file = INPUT_DIR / f"{name}.c"
-    output_dir = PROMETHEUS_OUTPUT_DIR / name
+    output_dir = prometheus_root / name
 
     INPUT_DIR.mkdir(parents=True, exist_ok=True)
-    PROMETHEUS_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    prometheus_root.mkdir(parents=True, exist_ok=True)
     input_file.write_text(make_input_kernel(point), encoding="utf-8")
 
     required = [
@@ -251,6 +254,21 @@ def run_prometheus(
         "--ap_multiple_burst",
         "--allow_multiple_transfer",
     ]
+
+    if precision_request is not None:
+        resolved_spec = precision_request.resolve(gemm_k=point[2])
+        command.extend(
+            [
+                "--dtype",
+                "int",
+                "--a_bits",
+                str(resolved_spec.a_bits),
+                "--b_bits",
+                str(resolved_spec.b_bits),
+                "--c_bits",
+                str(resolved_spec.c_bits),
+            ]
+        )
 
     optional_budgets = {
         "--BRAM": BRAM,
@@ -295,7 +313,7 @@ def extract_layout_blocks(host_cpp: str) -> tuple[str, str]:
     setup_start = re.search(r"(?m)^\s*float\s+A_ori\b", host_cpp)
     setup_end = re.search(r"(?m)^\s*cl_int\s+err\s*;", host_cpp)
     result_start = re.search(
-        r"(?m)^\s*kernel_gemm\s*\(\s*A_ori\s*,\s*B_ori\s*,\s*C_ori\s*\)\s*;",
+        r"\bkernel_gemm\s*\(\s*A_ori\s*,\s*B_ori\s*,\s*C_ori\s*\)\s*;",
         host_cpp,
     )
     result_end = re.search(
@@ -373,6 +391,12 @@ def resolve_precision(
         c_bits=c_bits,
     )
     return req.label, req
+
+
+def resolve_prometheus_dir(precision_label: str) -> Path:
+    if precision_label == "float32":
+        return PROMETHEUS_OUTPUT_DIR
+    return DSE_DIR / f"generated_{precision_label}"
 
 
 def resolve_output_dir(precision_label: str, output_dir: Path | None) -> Path:
@@ -550,6 +574,7 @@ def main() -> int:
     except TransformError as exc:
         parser.error(str(exc))
 
+    prometheus_root = resolve_prometheus_dir(precision_label)
     output_root = resolve_output_dir(precision_label, args.output_dir)
     succeeded: list[str] = []
     failed: list[tuple[str, str]] = []
@@ -560,7 +585,11 @@ def main() -> int:
 
         try:
             generated = run_prometheus(
-                point, args.force, args.reuse_prometheus
+                point,
+                args.force,
+                args.reuse_prometheus,
+                prometheus_root=prometheus_root,
+                precision_request=precision_request,
             )
             build, resolved_label = create_build(
                 point,
@@ -600,10 +629,10 @@ def main() -> int:
         finally:
             # Fix permissions for all created paths for this matrix point
             fix_permissions(INPUT_DIR / f"{name}.c")
-            fix_permissions(PROMETHEUS_OUTPUT_DIR / name)
+            fix_permissions(prometheus_root / name)
             fix_permissions(output_root / name)
             fix_permissions(INPUT_DIR)
-            fix_permissions(PROMETHEUS_OUTPUT_DIR)
+            fix_permissions(prometheus_root)
             fix_permissions(output_root)
 
         succeeded.append(name)

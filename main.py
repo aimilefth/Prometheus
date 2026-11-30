@@ -53,6 +53,17 @@ if __name__ == "__main__":
     parser.add_argument("--MAX_UF", type=int, default=0, help="Number of SLR. Default is 3")
     parser.add_argument("--ON_CHIP_MEM_SIZE", type=int, default=0, help="Number of SLR. Default is 3")
     parser.add_argument("--DSP", type=int, default=0, help="Number of SLR. Default is 3")
+    parser.add_argument(
+        "--dtype",
+        type=str,
+        default="float32",
+        choices=["float32", "float64", "int", "int8", "int8_int32"],
+        help="Target arithmetic precision for NLP resource/burst modeling (default: float32).",
+    )
+    parser.add_argument("--a_bits", type=int, default=0, help="Optional bitwidth override for array A in integer mode.")
+    parser.add_argument("--b_bits", type=int, default=0, help="Optional bitwidth override for array B in integer mode.")
+    parser.add_argument("--c_bits", type=int, default=0, help="Optional bitwidth override for array C in integer mode.")
+    parser.add_argument("--dsp_per_mac", type=float, default=0, help="Optional DSP-per-multiply override in integer mode (default: 1.0).")
 
 
     parser.add_argument("--folder", type=str, default="prometheus", help="Name of the folder to store the files. Default is 'prometheus'")
@@ -136,7 +147,17 @@ if __name__ == "__main__":
     pragmas = [[] for k in range(len(UB))]
     pragmas_top = False
 
-    res = ressources.Ressources()
+    array_bitwidths = {}
+    if args.a_bits > 0:
+        array_bitwidths["A"] = args.a_bits
+    if args.b_bits > 0:
+        array_bitwidths["B"] = args.b_bits
+    if args.c_bits > 0:
+        array_bitwidths["C"] = args.c_bits
+
+    res = ressources.Ressources(dtype=args.dtype, array_bitwidths=array_bitwidths or None)
+    if args.dsp_per_mac > 0 and res.is_integer:
+        res.DSP_per_operation["*"] = args.dsp_per_mac
     if args.SLR != 0:
         res.SLR = args.SLR
     if args.factor != 0:
@@ -168,7 +189,19 @@ if __name__ == "__main__":
 
 
 
-    code_gen.code_gen(args.update_shape, res.SLR, nlp_file, nlp_log, args.file, output, host_name, schedule, analysis)
+    code_gen.code_gen(
+        args.update_shape,
+        res.SLR,
+        nlp_file,
+        nlp_log,
+        args.file,
+        output,
+        host_name,
+        schedule,
+        analysis,
+        pipeline_ii=res.pipeline_ii,
+        is_integer=res.is_integer,
+    )
 
     try:
         os.system(f"clang-format -i {output}")

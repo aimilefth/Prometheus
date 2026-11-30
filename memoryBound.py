@@ -301,27 +301,19 @@ class memoryBound:
         else:
             return 1
 
-    def change_TC(self, TC):
-        current_burst = 16
-        if TC%16==0:
-            current_burst = 16
-        elif TC%8==0:
-            current_burst = 8
-        elif TC%4==0:
-            current_burst = 4
-        elif TC%2==0:
-            current_burst = 2
-        else:
-            current_burst = 1
+    def change_TC(self, TC, max_burst=16):
+        current_burst = 1
+        b = max_burst
+        while b >= 1:
+            if TC % b == 0:
+                current_burst = b
+                break
+            b //= 2
         
         original = TC / current_burst
         
-        new_TC = 0
-        for k in range(TC, 10*TC):
-            if k%16==0:
-                new_TC = k
-                break
-        new = new_TC / 16
+        new_TC = TC + (max_burst - (TC % max_burst)) % max_burst
+        new = new_TC / max_burst
         if new < original:
             return True, new_TC
         else:
@@ -411,7 +403,7 @@ class memoryBound:
             
         for k in range(len(self.schedule)):
             param.append(f"II_S{k}_par = 1;")
-            param.append(f"II_S{k}_seq = 3;")
+            param.append(f"II_S{k}_seq = {self.res.II_seq};")
         
         for k in list(self.TC.keys()):
             tc = []
@@ -479,18 +471,34 @@ class memoryBound:
 
         return param
 
+    def _max_burst_for_loop(self, loop_id):
+        loop_it = self.iterators[loop_id]
+        max_b = 16
+        found = False
+        for stat_id, sched in enumerate(self.schedule):
+            if loop_id not in sched[1::2]:
+                continue
+            for access in self.analysis.dic[stat_id]["read"] + self.analysis.dic[stat_id]["write"]:
+                if "[" not in access:
+                    continue
+                arr = access.split("[")[0]
+                its = self.extract_iterators(access)
+                if its and its[-1] == loop_it:
+                    b = self.res.get_max_burst(arr)
+                    if not found or b > max_b:
+                        max_b = b
+                        found = True
+        return max_b
+
     def add_variables(self):
         var = []
 
         for k in list(self.TC.keys()):
             tc = []
             tc_ori = self.TC[k]
-            tc_ori_16 = 1
-            for j in range(tc_ori, tc_ori*16):
-                if j % 16 == 0:
-                    tc_ori_16 = j
-                    break
-            var.append(f"TC{k} integer >= {tc_ori} <= {tc_ori_16};")
+            max_b = self._max_burst_for_loop(k)
+            tc_ori_padded = tc_ori + (max_b - (tc_ori % max_b)) % max_b
+            var.append(f"TC{k} integer >= {tc_ori} <= {tc_ori_padded};")
 
         what_is_fuse = self.what_is_fuse()
         for k in range(len(what_is_fuse)):
@@ -931,10 +939,16 @@ class memoryBound:
                 for n in array_in_commun[arr]:
                     name += f"S{n}_"
                 name = name[:-1]
-                tot_buffer += [f"footprint_{arr}_{name}_reuse"]
+                mem_weight = self.res.get_mem_weight(arr)
+                mem_term = (
+                    f"footprint_{arr}_{name}_reuse"
+                    if mem_weight == 1.0
+                    else f"{mem_weight} * footprint_{arr}_{name}_reuse"
+                )
+                tot_buffer += [mem_term]
                 if id_fused_task not in list(tot_buffer_per_fused_task.keys()):
                     tot_buffer_per_fused_task[id_fused_task] = []
-                tot_buffer_per_fused_task[id_fused_task].append(f"footprint_{arr}_{name}_reuse")
+                tot_buffer_per_fused_task[id_fused_task].append(mem_term)
                 
 
                 for n in range(len(array_in_commun[arr])):
@@ -1627,7 +1641,9 @@ class memoryBound:
                 constraints.append(f"{array}_is_fully_transfered_on_last_dim_FT{id_task} = {' + '.join(cc)}; # the array {array} is fully transfered on the last dimension")
                 
             
-            for k in [1,2,4,8,16]:
+            burst_choices = self.res.get_burst_choices(array)
+            max_burst_arr = self.res.get_max_burst(array)
+            for k in burst_choices:
                 var.append(f"burst_{array}_is_{k} binary;")
                 # var.append(f"cte_{id_cte} integer >=0;")
                 only_one.append(f"burst_{array}_is_{k}")
@@ -1668,11 +1684,7 @@ class memoryBound:
             
 
                     ori_tc = self.TC[last_dim_loop]
-                    shift = 0
-                    for e in range(ori_tc):
-                        if (e+ori_tc)%16==0:
-                            shift = e
-                            break
+                    shift = (max_burst_arr - (ori_tc % max_burst_arr)) % max_burst_arr
                     ccc = f"cte_burst_without_tiling_TC{last_dim_loop}_for_{array} integer >= 0 <= {shift};"
                     ccc1 = f"is_tc{last_dim_loop}_burst_witout_tiling_for_{array} binary;"
                     if ccc not in var:
@@ -1788,14 +1800,10 @@ class memoryBound:
                         if array not in already_seen:
                             if array in r:
                                 footprint_array[array] = np.prod(self.analysis.arrays_size[array])
-                                if footprint_array[array] % 16 == 0:
-                                    burst_size[array] =  16
-                                elif footprint_array[array] % 8 == 0:
-                                    burst_size[array] =  8
-                                elif footprint_array[array] % 4 == 0:
-                                    burst_size[array] =  4
-                                elif footprint_array[array] % 2 == 0:
-                                    burst_size[array] =  2
+                                for b in reversed(self.res.get_burst_choices(array)):
+                                    if footprint_array[array] % b == 0:
+                                        burst_size[array] = b
+                                        break
 
 
                                 var.append(f"burst_{array} integer >= 0;")
@@ -2230,7 +2238,11 @@ class memoryBound:
                     constraints.append(f"remplissage_from_{S0}_to_{S1} = {size_output} / {d_write};")
                     d_read = f"debit_S{S1}_from_S{S0}"
                     constraints.append(f"nb_element_read_{S1}_from_{S0} = remplissage_from_{S0}_to_{S1} * {d_read};")
-                    con_fifo += [f"{size_output} - nb_element_read_{S1}_from_{S0}"]
+                    fifo_weight = self.res.get_mem_weight(output_name)
+                    if fifo_weight == 1.0:
+                        con_fifo += [f"{size_output} - nb_element_read_{S1}_from_{S0}"]
+                    else:
+                        con_fifo += [f"{fifo_weight} * ({size_output} - nb_element_read_{S1}_from_{S0})"]
             if len(con_fifo) > 0:
                 constraints.append(f"fifo_size = {' + '.join(con_fifo)}; # total fifo size")
             else:
