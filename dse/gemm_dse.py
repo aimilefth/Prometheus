@@ -36,6 +36,19 @@ import sys
 import textwrap
 from pathlib import Path
 
+try:
+    from transform_to_int import (
+        SUPPORTED_PRECISIONS as INT_PRECISIONS,
+        TransformError,
+        transform_build_dir,
+    )
+except ImportError:
+    from dse.transform_to_int import (
+        SUPPORTED_PRECISIONS as INT_PRECISIONS,
+        TransformError,
+        transform_build_dir,
+    )
+
 
 DSE_DIR = Path(__file__).resolve().parent
 PROMETHEUS_ROOT = DSE_DIR.parent
@@ -43,6 +56,7 @@ TEMPLATE_DIR = DSE_DIR / "template_build"
 INPUT_DIR = DSE_DIR / "inputs"
 PROMETHEUS_OUTPUT_DIR = DSE_DIR / "generated"
 BUILD_DIR = DSE_DIR / "builds"
+DEFAULT_PRECISION = "float32"
 
 # Host ownership permissions passed via docker_run.sh
 HOST_UID = os.environ.get("HOST_UID")
@@ -110,11 +124,12 @@ GEMM_TRIPLETS: list[tuple[int, int, int]] = [
 # Prometheus/FPGA resource budgets. Set an optional budget to None to omit the
 # corresponding command-line option and let Prometheus use its default.
 SLR = 1
-DSP = 1968
+DSP = 1312
 BRAM: int | None = None
 FF: int | None = None
 LUT: int | None = None
-ON_CHIP_MEM_SIZE_RAW: int | None = 4783104 # Number of Elements (Words, 32b) that can be stored. Both BRAM and URAM
+ON_CHIP_MEM_SIZE_RAW: int | None = 1228800
+ # Number of Elements (Words, 32b) that can be stored. Both BRAM and URAM
 ON_CHIP_MEM_SIZE_PERCENTAGE: float = 0.8
 
 # Safely yields None if ON_CHIP_MEM_SIZE_RAW is None
@@ -302,13 +317,24 @@ def update_host_testbench(template_host: Path, generated_host: Path) -> None:
     template_host.write_text(host_text, encoding="utf-8")
 
 
+def resolve_output_dir(precision: str, output_dir: Path | None) -> Path:
+    if output_dir is not None:
+        return output_dir
+    if precision == "float32":
+        return BUILD_DIR
+    return DSE_DIR / f"builds_{precision}"
+
+
 def create_build(
     point: tuple[int, int, int],
     prometheus_output: Path,
     force: bool,
+    *,
+    output_root: Path = BUILD_DIR,
+    precision: str = DEFAULT_PRECISION,
 ) -> Path:
     name = point_name(point)
-    build_dir = BUILD_DIR / name
+    build_dir = output_root / name
 
     if not TEMPLATE_DIR.is_dir():
         raise DseError(f"Template directory not found: {TEMPLATE_DIR}")
@@ -317,7 +343,7 @@ def create_build(
             raise DseError(f"{build_dir} already exists; use --force")
         shutil.rmtree(build_dir)
 
-    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    output_root.mkdir(parents=True, exist_ok=True)
     shutil.copytree(TEMPLATE_DIR, build_dir)
 
     src_dir = build_dir / "src"
@@ -333,6 +359,15 @@ def create_build(
         build_dir / "host" / "tb_gemm.cpp",
         prometheus_output / "src" / "host.cpp",
     )
+
+    if precision != "float32":
+        transform_build_dir(
+            build_dir,
+            build_dir,
+            precision=precision,
+            force=force,
+        )
+
     return build_dir
 
 
@@ -342,6 +377,24 @@ def main() -> int:
     )
     parser.add_argument("--reuse-prometheus", action="store_true")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--precision",
+        choices=("float32",) + INT_PRECISIONS,
+        default=DEFAULT_PRECISION,
+        help=(
+            "Target build precision (default: float32). "
+            "Integer precisions convert both kernel and host code via transform_to_int.py."
+        ),
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Output root directory for generated builds "
+            "(default: dse/builds for float32, dse/builds_<precision> for integer)."
+        ),
+    )
     parser.add_argument(
         "--stop-on-error",
         action="store_true",
@@ -370,19 +423,26 @@ def main() -> int:
         if value is not None and value <= 0:
             parser.error(f"{name} must be positive or None")
 
+    output_root = resolve_output_dir(args.precision, args.output_dir)
     succeeded: list[str] = []
     failed: list[tuple[str, str]] = []
 
     for point in dict.fromkeys(GEMM_TRIPLETS):
         name = point_name(point)
-        print(f"[gemm-dse] generating {name}", flush=True)
+        print(f"[gemm-dse] generating {name} ({args.precision})", flush=True)
 
         try:
             generated = run_prometheus(
                 point, args.force, args.reuse_prometheus
             )
-            build = create_build(point, generated, args.force)
-        except (DseError, OSError, subprocess.CalledProcessError) as exc:
+            build = create_build(
+                point,
+                generated,
+                args.force,
+                output_root=output_root,
+                precision=args.precision,
+            )
+        except (DseError, TransformError, OSError, subprocess.CalledProcessError) as exc:
             message = f"{type(exc).__name__}: {exc}"
             failed.append((name, message))
             print(
@@ -414,10 +474,10 @@ def main() -> int:
             # Fix permissions for all created paths for this matrix point
             fix_permissions(INPUT_DIR / f"{name}.c")
             fix_permissions(PROMETHEUS_OUTPUT_DIR / name)
-            fix_permissions(BUILD_DIR / name)
+            fix_permissions(output_root / name)
             fix_permissions(INPUT_DIR)
             fix_permissions(PROMETHEUS_OUTPUT_DIR)
-            fix_permissions(BUILD_DIR)
+            fix_permissions(output_root)
 
         succeeded.append(name)
         print(f"[gemm-dse] created {build}", flush=True)
