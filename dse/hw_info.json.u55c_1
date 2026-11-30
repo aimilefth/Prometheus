@@ -1,0 +1,20 @@
+{
+  "architecture": "ultrascale",
+  "device": "u55c_1",
+  "DEVICE_PATH": "/opt/xilinx/platforms/xilinx_u55c_gen3x16_xdma_3_202210_1/xilinx_u55c_gen3x16_xdma_3_202210_1.xpfm",
+  "MEMORY_TARGETS": {
+    "inA": "HBM[0]",
+    "inB": "HBM[1]",
+    "outC": "HBM[2]"
+  },
+  "BRAM18K": 1200,
+  "DSP": 2664,
+  "FF": 773760,
+  "LUT": 386880,
+  "URAM": 320,
+  "ddr_latency": 64,
+  "ddr_A_port_bw_GBs": 15.2,
+  "ddr_B_port_bw_GBs": 15.2,
+  "ddr_C_port_bw_GBs": 15.2,
+  "ddr_bw_GBs": 45.6
+}

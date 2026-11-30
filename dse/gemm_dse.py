@@ -27,6 +27,7 @@ kernel result has been copied back into C_new_0.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -155,6 +156,25 @@ RESULT_END = "// PROMETHEUS_DSE_END_RESULT_LAYOUT"
 
 class DseError(RuntimeError):
     pass
+
+
+def load_device_budgets(hw_info_path: Path) -> tuple[str, int, int]:
+    """Load DSP and ON_CHIP_MEM_SIZE_RAW (1024 * BRAM18K) from a hw_info JSON file."""
+    if not hw_info_path.is_file():
+        raise DseError(f"Device hw_info file not found: {hw_info_path}")
+    try:
+        data = json.loads(hw_info_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise DseError(f"Invalid JSON in {hw_info_path}: {exc}") from exc
+
+    if "DSP" not in data:
+        raise DseError(f"Missing 'DSP' key in {hw_info_path}")
+    bram_max = data.get("BRAM18K", data.get("BRAM"))
+    if bram_max is None:
+        raise DseError(f"Missing 'BRAM18K' key in {hw_info_path}")
+
+    device_name = str(data.get("device", hw_info_path.name))
+    return device_name, int(data["DSP"]), 1024 * int(bram_max)
 
 
 def point_name(point: tuple[int, int, int]) -> str:
@@ -460,6 +480,15 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--device",
+        type=Path,
+        default=None,
+        help=(
+            "Path to a hw_info JSON file (e.g. dse/hw_info.json.vck190). "
+            "Sets DSP from 'DSP' and ON_CHIP_MEM_SIZE_RAW to 1024 * 'BRAM18K'."
+        ),
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,
@@ -484,6 +513,20 @@ def main() -> int:
     for point in GEMM_TRIPLETS:
         if len(point) != 3 or min(point) <= 0:
             parser.error(f"Invalid GEMM triplet: {point!r}")
+
+    global DSP, ON_CHIP_MEM_SIZE_RAW, ON_CHIP_MEM_SIZE
+    if args.device is not None:
+        try:
+            device_name, DSP, ON_CHIP_MEM_SIZE_RAW = load_device_budgets(args.device)
+        except DseError as exc:
+            parser.error(str(exc))
+        ON_CHIP_MEM_SIZE = int(ON_CHIP_MEM_SIZE_RAW * ON_CHIP_MEM_SIZE_PERCENTAGE)
+        print(
+            f"[gemm-dse] device={device_name} ({args.device}): "
+            f"DSP={DSP}, ON_CHIP_MEM_SIZE_RAW={ON_CHIP_MEM_SIZE_RAW}, "
+            f"ON_CHIP_MEM_SIZE={ON_CHIP_MEM_SIZE}",
+            flush=True,
+        )
 
     for name, value in {
         "SLR": SLR,
