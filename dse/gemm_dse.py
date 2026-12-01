@@ -405,12 +405,18 @@ def resolve_precision(
     return req.label, req
 
 
-def resolve_output_dir(precision_label: str, output_dir: Path | None) -> Path:
+def resolve_output_dir(
+    precision_label: str,
+    output_dir: Path | None,
+    *,
+    from_float: bool = False,
+) -> Path:
     if output_dir is not None:
         return output_dir
     if precision_label == "float32":
         return BUILD_DIR
-    return DSE_DIR / f"builds_{precision_label}"
+    suffix = "_from_float" if from_float else ""
+    return DSE_DIR / f"builds_{precision_label}{suffix}"
 
 
 def create_build(
@@ -510,6 +516,15 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--from-float",
+        action="store_true",
+        help=(
+            "When generating integer builds, run (or reuse) Prometheus in float32 "
+            "mode (dse/generated/gemm_I_J_K) and apply transform_to_int afterward "
+            "instead of invoking the integer-aware Prometheus compiler."
+        ),
+    )
+    parser.add_argument(
         "--device",
         type=Path,
         default=None,
@@ -581,14 +596,21 @@ def main() -> int:
         parser.error(str(exc))
 
     prometheus_root = PROMETHEUS_OUTPUT_DIR
-    output_root = resolve_output_dir(precision_label, args.output_dir)
+    prometheus_precision = None if args.from_float else precision_request
+    output_root = resolve_output_dir(
+        precision_label,
+        args.output_dir,
+        from_float=args.from_float and precision_request is not None,
+    )
     succeeded: list[str] = []
     failed: list[tuple[str, str]] = []
 
     for point in dict.fromkeys(GEMM_TRIPLETS):
         base_name = point_name(point)
+        prom_dir_name = point_dir_name(point, prometheus_precision)
         dir_name = point_dir_name(point, precision_request)
-        print(f"[gemm-dse] generating {dir_name} ({precision_label})", flush=True)
+        mode_note = " via float32 + transform_to_int" if (args.from_float and precision_request is not None) else ""
+        print(f"[gemm-dse] generating {dir_name} ({precision_label}{mode_note})", flush=True)
 
         try:
             generated = run_prometheus(
@@ -596,7 +618,7 @@ def main() -> int:
                 args.force,
                 args.reuse_prometheus,
                 prometheus_root=prometheus_root,
-                precision_request=precision_request,
+                precision_request=prometheus_precision,
             )
             build, resolved_label = create_build(
                 point,
@@ -636,7 +658,7 @@ def main() -> int:
         finally:
             # Fix permissions for all created paths for this matrix point
             fix_permissions(INPUT_DIR / f"{base_name}.c")
-            fix_permissions(prometheus_root / dir_name)
+            fix_permissions(prometheus_root / prom_dir_name)
             fix_permissions(output_root / dir_name)
             fix_permissions(INPUT_DIR)
             fix_permissions(prometheus_root)
