@@ -1,11 +1,26 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import argparse
-import json
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+PROMETHEUS_ROOT = Path(__file__).resolve().parents[2]
+if str(PROMETHEUS_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROMETHEUS_ROOT))
+
+from dse.hw_info import (
+    DEFAULT_DEVICE,
+    discover_device_hw_info_paths,
+    load_hw_info,
+    resolve_device_name,
+    resolve_hw_info_path,
+    validate_hw_info,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -19,12 +34,8 @@ URAM_KBIT = 288.0
 KBIT_PER_MBIT = 1024.0
 
 DEVICE_CONFIGS = {
-    "vck190": {
-        "hw_info_file": "hw_info.json.vck190",
-    },
-    "vek280": {
-        "hw_info_file": "hw_info.json.vek280",
-    },
+    name: {"hw_info_file": path}
+    for name, path in discover_device_hw_info_paths().items()
 }
 
 EXPERIMENT_RE = r"gemm_I(?P<GEMM_I>\d+)_J(?P<GEMM_J>\d+)_K(?P<GEMM_K>\d+)"
@@ -64,31 +75,17 @@ GENERATED_COLUMNS = [
 
 def load_device_parameters(device: str, hw_info_file: Path | None = None) -> dict:
     """Load device resources from hw_info.json or the configured device file."""
-    if hw_info_file is None:
-        hw_info_path = (
-            Path(__file__).resolve().parent
-            / DEVICE_CONFIGS[device]["hw_info_file"]
-        ).resolve()
-    else:
-        hw_info_path = hw_info_file.expanduser().resolve()
-
-    if not hw_info_path.is_file():
-        raise SystemExit(
-            f"Hardware info file does not exist for device '{device}': "
-            f"{hw_info_path}"
+    hw_info_path = resolve_hw_info_path(hw_info_json=hw_info_file, device=device)
+    try:
+        hw_info = load_hw_info(hw_info_path)
+        validate_hw_info(
+            hw_info,
+            hw_info_path,
+            ("BRAM18K", "URAM", "DSP", "ddr_bw_GBs"),
         )
-
-    with hw_info_path.open("r", encoding="utf-8") as f:
-        hw_info = json.load(f)
-
-    required_keys = ["BRAM18K", "URAM", "DSP", "ddr_bw_GBs"]
-    missing = [key for key in required_keys if key not in hw_info]
-
-    if missing:
-        raise SystemExit(
-            f"Hardware info file '{hw_info_path}' is missing required keys: "
-            + ", ".join(missing)
-        )
+        resolved_device = resolve_device_name(hw_info, hw_info_path)
+    except (FileNotFoundError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
 
     bram_count = float(hw_info["BRAM18K"])
     uram_count = float(hw_info["URAM"])
@@ -103,6 +100,7 @@ def load_device_parameters(device: str, hw_info_file: Path | None = None) -> dic
     pl_peak_gflops = dsp_count * FREQ_MHZ * 2.0 / 1000.0
 
     return {
+        "device": resolved_device,
         "hw_info_path": hw_info_path,
         "memory_bandwidth_gbps": memory_bandwidth_gbps,
         "pl_peak_gflops": pl_peak_gflops,
@@ -349,15 +347,17 @@ def main() -> None:
     )
     parser.add_argument(
         "--device",
-        choices=DEVICE_CONFIGS.keys(),
-        default="vck190",
-        help="Target device (default: vck190)",
+        choices=sorted(DEVICE_CONFIGS.keys()),
+        default=DEFAULT_DEVICE,
+        help=f"Target device (default: {DEFAULT_DEVICE})",
     )
     parser.add_argument(
+        "--hw-info-json",
         "--hw-info",
+        dest="hw_info_json",
         type=Path,
         default=None,
-        help="Optional explicit hw_info.json path; overrides the device default path",
+        help="Optional explicit hw_info.json path; overrides --device",
     )
     parser.add_argument(
         "-o",
@@ -376,10 +376,10 @@ def main() -> None:
             f"{args.input_csv.stem}_design_stats{args.input_csv.suffix}"
         )
 
-    device_params = load_device_parameters(args.device, args.hw_info)
+    device_params = load_device_parameters(args.device, args.hw_info_json)
 
     print(
-        f"Using device '{args.device}' from "
+        f"Using device '{device_params['device']}' from "
         f"'{device_params['hw_info_path']}'"
     )
     print(

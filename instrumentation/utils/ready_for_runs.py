@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 import os
+import sys
 import shutil
 import argparse
+from pathlib import Path
 
+PROMETHEUS_ROOT = Path(__file__).resolve().parents[2]
+if str(PROMETHEUS_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROMETHEUS_ROOT))
 
-DEVICE_CONFIGS = {
-    'vck190': {
-        'build_dir': 'build_dir.hw.xilinx_vck190_base_dfx_202520_1',
-    },
-    'vek280': {
-        'build_dir': 'build_dir.hw.vek280_custom_dfx',
-    },
-}
+from dse.hw_info import (
+    DEFAULT_DEVICE,
+    discover_device_hw_info_paths,
+    load_hw_info,
+    resolve_hw_info_path,
+    resolve_platform_xsa,
+)
+
+DEVICE_CHOICES = sorted(discover_device_hw_info_paths().keys())
 
 
 def main():
@@ -30,11 +36,30 @@ def main():
     )
     parser.add_argument(
         '--device',
-        choices=DEVICE_CONFIGS.keys(),
-        default='vck190',
-        help="Target device (default: vck190)."
+        choices=DEVICE_CHOICES,
+        default=DEFAULT_DEVICE,
+        help=f"Target device (default: {DEFAULT_DEVICE})."
+    )
+    parser.add_argument(
+        '--hw-info-json',
+        '--hw-info',
+        dest='hw_info_json',
+        type=Path,
+        default=None,
+        help="Optional explicit hw_info.json path; overrides --device."
     )
     args = parser.parse_args()
+
+    try:
+        hw_info_path = resolve_hw_info_path(
+            hw_info_json=args.hw_info_json,
+            device=args.device,
+        )
+        hw_info = load_hw_info(hw_info_path)
+        platform_xsa = resolve_platform_xsa(hw_info, hw_info_path)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[Error] {exc}")
+        return
 
     # Validate source directory
     if not os.path.isdir(args.hw_designs_dir):
@@ -59,7 +84,7 @@ def main():
         src_exe = os.path.join(exp_dir, 'kernel_nlp_host.exe')
         src_xclbin = os.path.join(
             exp_dir,
-            DEVICE_CONFIGS[args.device]['build_dir'],
+            f'build_dir.hw.{platform_xsa}',
             'kernel_nlp.xclbin'
         )
         src_xrt = os.path.join(exp_dir, 'xrt.ini')

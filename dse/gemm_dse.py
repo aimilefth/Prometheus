@@ -38,6 +38,20 @@ import textwrap
 from pathlib import Path
 
 try:
+    from hw_info import (
+        DEFAULT_HW_INFO_PATH,
+        load_hw_info,
+        patch_frequency_assignment,
+        patch_makefile_device,
+        patch_run_settings_device,
+        patch_system_cfg_memory,
+        resolve_architecture,
+        resolve_device_name,
+        resolve_hw_info_path,
+        system_configs,
+        validate_ddr_fields,
+        validate_hw_info,
+    )
     from transform_to_int import (
         MAX_AB_BITWIDTH,
         MAX_C_BITWIDTH,
@@ -48,6 +62,20 @@ try:
         transform_build_dir,
     )
 except ImportError:
+    from dse.hw_info import (
+        DEFAULT_HW_INFO_PATH,
+        load_hw_info,
+        patch_frequency_assignment,
+        patch_makefile_device,
+        patch_run_settings_device,
+        patch_system_cfg_memory,
+        resolve_architecture,
+        resolve_device_name,
+        resolve_hw_info_path,
+        system_configs,
+        validate_ddr_fields,
+        validate_hw_info,
+    )
     from dse.transform_to_int import (
         MAX_AB_BITWIDTH,
         MAX_C_BITWIDTH,
@@ -158,23 +186,40 @@ class DseError(RuntimeError):
     pass
 
 
-def load_device_budgets(hw_info_path: Path) -> tuple[str, int, int]:
-    """Load DSP and ON_CHIP_MEM_SIZE_RAW (1024 * BRAM18K) from a hw_info JSON file."""
-    if not hw_info_path.is_file():
-        raise DseError(f"Device hw_info file not found: {hw_info_path}")
+def load_hw_context(
+    hw_info_arg: str | Path | None,
+) -> tuple[Path, dict[str, object], str, str, int, int]:
+    """Load and validate a GEMM_SA-format hw_info.json file for Prometheus DSE."""
+    hw_info_path = resolve_hw_info_path(hw_info_json=hw_info_arg)
     try:
-        data = json.loads(hw_info_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise DseError(f"Invalid JSON in {hw_info_path}: {exc}") from exc
+        hw_info = load_hw_info(hw_info_path)
+        validate_hw_info(
+            hw_info,
+            hw_info_path,
+            ("architecture", "DSP", "DEVICE_PATH", "MEMORY_TARGETS"),
+        )
+        validate_ddr_fields(hw_info, hw_info_path)
+        architecture = resolve_architecture(hw_info)
+        device_name = resolve_device_name(hw_info, hw_info_path)
+    except (FileNotFoundError, ValueError) as exc:
+        raise DseError(str(exc)) from exc
 
-    if "DSP" not in data:
-        raise DseError(f"Missing 'DSP' key in {hw_info_path}")
-    bram_max = data.get("BRAM18K", data.get("BRAM"))
+    bram_max = hw_info.get("BRAM18K", hw_info.get("BRAM"))
     if bram_max is None:
         raise DseError(f"Missing 'BRAM18K' key in {hw_info_path}")
 
-    device_name = str(data.get("device", hw_info_path.name))
-    return device_name, int(data["DSP"]), 1024 * int(bram_max)
+    memory_targets = hw_info.get("MEMORY_TARGETS")
+    if not isinstance(memory_targets, dict) or not memory_targets:
+        raise DseError(f"'MEMORY_TARGETS' must be a non-empty object in {hw_info_path}")
+
+    return (
+        hw_info_path,
+        hw_info,
+        architecture,
+        device_name,
+        int(hw_info["DSP"]),
+        1024 * int(bram_max),
+    )
 
 
 def point_name(point: tuple[int, int, int]) -> str:
@@ -409,14 +454,60 @@ def resolve_output_dir(
     precision_label: str,
     output_dir: Path | None,
     *,
+    architecture: str,
+    device: str,
     from_float: bool = False,
 ) -> Path:
     if output_dir is not None:
         return output_dir
     if precision_label == "float32":
-        return BUILD_DIR
+        return BUILD_DIR / architecture / device
     suffix = "_from_float" if from_float else ""
-    return DSE_DIR / f"builds_{precision_label}{suffix}"
+    return DSE_DIR / f"builds_{precision_label}{suffix}" / architecture / device
+
+
+def patch_build_hw_config(
+    build_dir: Path,
+    *,
+    hw_info: dict[str, object],
+    architecture: str,
+    clock_mhz: float | None = None,
+    hls_clock_mhz: float | None = None,
+) -> None:
+    """Patch copied template build config files using hw_info (matching GEMM_SA)."""
+    device_path = hw_info.get("DEVICE_PATH")
+    if device_path:
+        run_settings = build_dir / "run_settings.sh"
+        if not run_settings.is_file():
+            raise DseError(f"Missing required file: {run_settings}")
+        patch_run_settings_device(run_settings, str(device_path))
+
+        makefile = build_dir / "Makefile"
+        if makefile.is_file():
+            patch_makefile_device(makefile, str(device_path), architecture=architecture)
+
+    memory_targets = hw_info.get("MEMORY_TARGETS")
+    if isinstance(memory_targets, dict) and memory_targets:
+        for cfg in system_configs(build_dir):
+            patch_system_cfg_memory(cfg, memory_targets, kernel_instance="kernel_nlp")
+
+    if hls_clock_mhz is not None:
+        hls_cfg = build_dir / "hls.cfg"
+        if not hls_cfg.is_file():
+            raise DseError(f"Missing required file: {hls_cfg}")
+        patch_frequency_assignment(
+            hls_cfg,
+            "clock",
+            int(round(float(hls_clock_mhz) * 1_000_000)),
+        )
+
+    if clock_mhz is not None:
+        for cfg in system_configs(build_dir):
+            patch_frequency_assignment(
+                cfg,
+                "freqHz",
+                int(round(float(clock_mhz) * 1_000_000)),
+            )
 
 
 def create_build(
@@ -426,6 +517,12 @@ def create_build(
     *,
     output_root: Path = BUILD_DIR,
     precision_request: PrecisionRequest | None = None,
+    hw_info: dict[str, object] | None = None,
+    hw_info_path: Path | None = None,
+    architecture: str = "versal",
+    device: str = "vck190",
+    clock_mhz: float | None = None,
+    hls_clock_mhz: float | None = None,
 ) -> tuple[Path, str]:
     dir_name = point_dir_name(point, precision_request)
     build_dir = output_root / dir_name
@@ -454,6 +551,20 @@ def create_build(
         prometheus_output / "src" / "host.cpp",
     )
 
+    if hw_info is not None:
+        try:
+            patch_build_hw_config(
+                build_dir,
+                hw_info=hw_info,
+                architecture=architecture,
+                clock_mhz=clock_mhz,
+                hls_clock_mhz=hls_clock_mhz,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            raise DseError(str(exc)) from exc
+
+    resolved_label = "float32"
+    resolved_spec = None
     if precision_request is not None:
         resolved_spec = precision_request.resolve(gemm_k=point[2])
         transform_build_dir(
@@ -462,9 +573,40 @@ def create_build(
             spec=resolved_spec,
             force=force,
         )
-        return build_dir, resolved_spec.name
+        resolved_label = resolved_spec.name
 
-    return build_dir, "float32"
+    design_metadata: dict[str, object] = {
+        "Experiment": dir_name,
+        "architecture": architecture,
+        "device": device,
+        "GEMM_I": point[0],
+        "GEMM_J": point[1],
+        "GEMM_K": point[2],
+        "datatype_type": "integer" if resolved_spec is not None else "floating",
+        "precision": resolved_label,
+        "SLR": SLR,
+        "DSP_budget": DSP,
+        "ON_CHIP_MEM_SIZE": ON_CHIP_MEM_SIZE,
+        "template_build": str(TEMPLATE_DIR.resolve()),
+    }
+    if hw_info_path is not None:
+        design_metadata["hw_info_json"] = str(hw_info_path)
+    if resolved_spec is not None:
+        design_metadata["datatype_input_a_bits"] = resolved_spec.a_bits
+        design_metadata["datatype_input_b_bits"] = resolved_spec.b_bits
+        design_metadata["datatype_output_bits"] = resolved_spec.c_bits
+        design_metadata["datatype_accum_bits"] = resolved_spec.c_bits
+    if clock_mhz is not None:
+        design_metadata["clock"] = clock_mhz
+    if hls_clock_mhz is not None:
+        design_metadata["hls_clock"] = hls_clock_mhz
+
+    (build_dir / "design.json").write_text(
+        json.dumps(design_metadata, indent=4),
+        encoding="utf-8",
+    )
+
+    return build_dir, resolved_label
 
 
 def main() -> int:
@@ -525,13 +667,28 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--hw-info-json",
         "--device",
-        type=Path,
-        default=None,
+        dest="hw_info_json",
+        type=str,
+        default=str(DEFAULT_HW_INFO_PATH),
         help=(
-            "Path to a hw_info JSON file (e.g. dse/hw_info.json.vck190). "
-            "Sets DSP from 'DSP' and ON_CHIP_MEM_SIZE_RAW to 1024 * 'BRAM18K'."
+            "Hardware profile JSON path or board name (e.g. dse/hw_info.json.vck190 "
+            f"or vck190). Default: {DEFAULT_HW_INFO_PATH}. "
+            "Sets DSP, ON_CHIP_MEM_SIZE, DEVICE_PATH, MEMORY_TARGETS, and architecture."
         ),
+    )
+    parser.add_argument(
+        "--clock",
+        type=float,
+        default=None,
+        help="Optional kernel link clock frequency in MHz (patches freqHz in system*.cfg).",
+    )
+    parser.add_argument(
+        "--hls-clock",
+        type=float,
+        default=None,
+        help="Optional HLS compile clock frequency in MHz (patches clock in hls.cfg).",
     )
     parser.add_argument(
         "--output-dir",
@@ -539,7 +696,8 @@ def main() -> int:
         default=None,
         help=(
             "Output root directory for generated builds "
-            "(default: dse/builds for float32, dse/builds_<precision> for integer)."
+            "(default: dse/builds/<architecture>/<device> for float32, "
+            "dse/builds_<precision>/<architecture>/<device> for integer)."
         ),
     )
     parser.add_argument(
@@ -559,19 +717,31 @@ def main() -> int:
         if len(point) != 3 or min(point) <= 0:
             parser.error(f"Invalid GEMM triplet: {point!r}")
 
+    if args.clock is not None and args.clock <= 0:
+        parser.error("--clock must be positive")
+    if args.hls_clock is not None and args.hls_clock <= 0:
+        parser.error("--hls-clock must be positive")
+
     global DSP, ON_CHIP_MEM_SIZE_RAW, ON_CHIP_MEM_SIZE
-    if args.device is not None:
-        try:
-            device_name, DSP, ON_CHIP_MEM_SIZE_RAW = load_device_budgets(args.device)
-        except DseError as exc:
-            parser.error(str(exc))
-        ON_CHIP_MEM_SIZE = int(ON_CHIP_MEM_SIZE_RAW * ON_CHIP_MEM_SIZE_PERCENTAGE)
-        print(
-            f"[gemm-dse] device={device_name} ({args.device}): "
-            f"DSP={DSP}, ON_CHIP_MEM_SIZE_RAW={ON_CHIP_MEM_SIZE_RAW}, "
-            f"ON_CHIP_MEM_SIZE={ON_CHIP_MEM_SIZE}",
-            flush=True,
-        )
+    try:
+        (
+            hw_info_path,
+            hw_info,
+            architecture,
+            device_name,
+            DSP,
+            ON_CHIP_MEM_SIZE_RAW,
+        ) = load_hw_context(args.hw_info_json)
+    except DseError as exc:
+        parser.error(str(exc))
+
+    ON_CHIP_MEM_SIZE = int(ON_CHIP_MEM_SIZE_RAW * ON_CHIP_MEM_SIZE_PERCENTAGE)
+    print(
+        f"[gemm-dse] device={device_name} architecture={architecture} ({hw_info_path}): "
+        f"DSP={DSP}, ON_CHIP_MEM_SIZE_RAW={ON_CHIP_MEM_SIZE_RAW}, "
+        f"ON_CHIP_MEM_SIZE={ON_CHIP_MEM_SIZE}",
+        flush=True,
+    )
 
     for name, value in {
         "SLR": SLR,
@@ -595,11 +765,13 @@ def main() -> int:
     except TransformError as exc:
         parser.error(str(exc))
 
-    prometheus_root = PROMETHEUS_OUTPUT_DIR
+    prometheus_root = PROMETHEUS_OUTPUT_DIR / architecture / device_name
     prometheus_precision = None if args.from_float else precision_request
     output_root = resolve_output_dir(
         precision_label,
         args.output_dir,
+        architecture=architecture,
+        device=device_name,
         from_float=args.from_float and precision_request is not None,
     )
     succeeded: list[str] = []
@@ -626,6 +798,12 @@ def main() -> int:
                 args.force,
                 output_root=output_root,
                 precision_request=precision_request,
+                hw_info=hw_info,
+                hw_info_path=hw_info_path,
+                architecture=architecture,
+                device=device_name,
+                clock_mhz=args.clock,
+                hls_clock_mhz=args.hls_clock,
             )
         except (DseError, TransformError, OSError, subprocess.CalledProcessError) as exc:
             message = f"{type(exc).__name__}: {exc}"

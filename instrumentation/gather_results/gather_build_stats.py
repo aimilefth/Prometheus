@@ -1,8 +1,24 @@
 #!/usr/bin/env python3
 import os
 import re
+import sys
 import argparse
+from pathlib import Path
 import pandas as pd
+
+PROMETHEUS_ROOT = Path(__file__).resolve().parents[2]
+if str(PROMETHEUS_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROMETHEUS_ROOT))
+
+from dse.hw_info import (
+    DEFAULT_DEVICE,
+    discover_device_hw_info_paths,
+    load_hw_info,
+    resolve_hw_info_path,
+    resolve_platform_xsa,
+)
+
+DEVICE_CHOICES = sorted(discover_device_hw_info_paths().keys())
 
 # ==========================================
 # Utility Functions
@@ -77,10 +93,10 @@ def get_max_runtime_and_memory(csv_path):
 
 def check_xclbin_exists(build_dir):
     """
-    Checks if the gemm.xclbin file exists.
+    Checks if the kernel_nlp.xclbin file exists.
     Returns 0 if it exists, 2 if it does not.
     """
-    xclbin_path = os.path.join(build_dir, 'gemm.xclbin')
+    xclbin_path = os.path.join(build_dir, 'kernel_nlp.xclbin')
     return 0 if os.path.exists(xclbin_path) else 2
 
 
@@ -176,7 +192,32 @@ def main():
         action='store_true',
         help="Keep base-CSV experiments and existing stats not updated by this run."
     )
+    parser.add_argument(
+        '--device',
+        choices=DEVICE_CHOICES,
+        default=DEFAULT_DEVICE,
+        help=f"Target device (default: {DEFAULT_DEVICE})."
+    )
+    parser.add_argument(
+        '--hw-info-json',
+        '--hw-info',
+        dest='hw_info_json',
+        type=Path,
+        default=None,
+        help="Optional explicit hw_info.json path; overrides --device."
+    )
     args = parser.parse_args()
+
+    try:
+        hw_info_path = resolve_hw_info_path(
+            hw_info_json=args.hw_info_json,
+            device=args.device,
+        )
+        hw_info = load_hw_info(hw_info_path)
+        platform_xsa = resolve_platform_xsa(hw_info, hw_info_path)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[Error] {exc}")
+        return
 
     if not os.path.isdir(args.hw_designs_dir):
         print(f"[Error] Hardware designs directory '{args.hw_designs_dir}' not found.")
@@ -242,22 +283,22 @@ def main():
         else:
             print(f"  -> [MISSING] Orchestrator memory log not found: {mem_log_path}")
 
-        # New project directory paths
+        # New project directory paths derived from hw_info DEVICE_PATH
         vitis_dir = os.path.join(
             exp_hw_dir,
-            '_x.hw.xilinx_vck190_base_dfx_202520_1'
+            f'_x.hw.{platform_xsa}'
         )
         build_dir = os.path.join(
             exp_hw_dir,
-            'build_dir.hw.xilinx_vck190_base_dfx_202520_1'
+            f'build_dir.hw.{platform_xsa}'
         )
 
-        # Validate completion code against gemm.xclbin presence
+        # Validate completion code against kernel_nlp.xclbin presence
         actual_code = check_xclbin_exists(build_dir)
         if orch_code is not None and actual_code != orch_code:
             print(
                 f"  -> [WARNING] Code mismatch! CSV says {orch_code}, "
-                f"but gemm.xclbin presence infers {actual_code}."
+                f"but kernel_nlp.xclbin presence infers {actual_code}."
             )
 
         # If no completion marker is available, retain the xclbin-based result.
@@ -265,12 +306,12 @@ def main():
 
         # New Vitis 2025.2 logs report total compile/link time using
         # INFO: [v++ 60-791] Total elapsed time.
-        hls_log = os.path.join(vitis_dir, 'logs', 'gemm', 'v++.log')
+        hls_log = os.path.join(vitis_dir, 'logs', 'kernel_nlp', 'v++.log')
         vpp_log = os.path.join(vitis_dir, 'logs', 'link', 'v++.log')
         vivado_log = os.path.join(vitis_dir, 'logs', 'link', 'vivado.log')
 
-        # HLS compile time is reported by v++ 60-791 in logs/gemm/v++.log.
-        hls_time = get_vpp_total_time(hls_log, stage_name="GEMM compile")
+        # HLS compile time is reported by v++ 60-791 in logs/kernel_nlp/v++.log.
+        hls_time = get_vpp_total_time(hls_log, stage_name="kernel_nlp compile")
         vivado_mem = get_vivado_peak_memory(vivado_log)
 
         vpp_time = None
