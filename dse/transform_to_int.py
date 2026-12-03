@@ -36,6 +36,11 @@ import re
 import shutil
 import sys
 
+try:
+    from transform_compute_ii1 import ComputeII1Error, rewrite_compute_pipeline_ii1
+except ImportError:
+    from dse.transform_compute_ii1 import ComputeII1Error, rewrite_compute_pipeline_ii1
+
 
 MIN_BITWIDTH = 1
 MAX_AB_BITWIDTH = 32
@@ -635,6 +640,8 @@ def transform_output_header(
 def transform_kernel_source(
     text: str,
     spec: IntPrecisionSpec,
+    *,
+    compute_ii1: bool = False,
 ) -> str:
     """Convert Prometheus src/kernel_nlp.cpp from float32 to ap_int types."""
     text = _replace_kernel_decl_types(text, spec)
@@ -648,6 +655,9 @@ def transform_kernel_source(
         r"\g<1>0",
         text,
     )
+
+    if compute_ii1:
+        text, _ = rewrite_compute_pipeline_ii1(text)
 
     _assert_no_stray_floats(text, "src/kernel_nlp.cpp")
     return text
@@ -962,6 +972,7 @@ def transform_build_dir(
     c_bits: int | None = None,
     gemm_k: int | None = None,
     spec: IntPrecisionSpec | None = None,
+    compute_ii1: bool = False,
     force: bool = False,
 ) -> tuple[Path, IntPrecisionSpec]:
     """Convert a Prometheus GEMM build directory from float32 to ap_int.
@@ -1005,7 +1016,12 @@ def transform_build_dir(
 
     # Kernel files (required)
     _transform_file(output_dir / "src" / "output_2.h", transform_output_header, spec, required=True)
-    _transform_file(output_dir / "src" / "kernel_nlp.cpp", transform_kernel_source, spec, required=True)
+    _transform_file(
+        output_dir / "src" / "kernel_nlp.cpp",
+        lambda src, s: transform_kernel_source(src, s, compute_ii1=compute_ii1),
+        spec,
+        required=True,
+    )
 
     # Host-side verification testbench & wrapper
     _transform_file(output_dir / "host" / "host_visible.h", transform_host_visible, spec, required=True)
@@ -1086,6 +1102,16 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--ii1",
+        "--compute-ii1",
+        dest="compute_ii1",
+        action="store_true",
+        help=(
+            "Rewrite compute '#pragma HLS pipeline II = 2' pragmas to 'II = 1' "
+            "inside compute functions in src/kernel_nlp.cpp."
+        ),
+    )
+    parser.add_argument(
         "--in-place",
         action="store_true",
         help="Transform input_dir in place instead of writing to output_dir.",
@@ -1112,17 +1138,19 @@ def main(argv: list[str] | None = None) -> int:
             a_bits=args.a_bits,
             b_bits=args.b_bits,
             c_bits=args.c_bits,
+            compute_ii1=args.compute_ii1,
             force=args.force,
         )
-    except (TransformError, OSError) as exc:
+    except (TransformError, ComputeII1Error, OSError) as exc:
         print(f"[transform-to-int] ERROR: {exc}", file=sys.stderr)
         return 1
 
+    ii_note = ", compute_ii=1" if args.compute_ii1 else ""
     print(
         f"[transform-to-int] converted ("
         f"A=ap_int<{spec.a_bits}>/{spec.a_host_scalar}, "
         f"B=ap_int<{spec.b_bits}>/{spec.b_host_scalar}, "
-        f"C=ap_int<{spec.c_bits}>/{spec.c_host_scalar}) -> {result}"
+        f"C=ap_int<{spec.c_bits}>/{spec.c_host_scalar}{ii_note}) -> {result}"
     )
     return 0
 

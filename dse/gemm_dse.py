@@ -52,6 +52,10 @@ try:
         validate_ddr_fields,
         validate_hw_info,
     )
+    from transform_compute_ii1 import (
+        ComputeII1Error,
+        transform_kernel_file_ii1,
+    )
     from transform_to_int import (
         MAX_AB_BITWIDTH,
         MAX_C_BITWIDTH,
@@ -75,6 +79,10 @@ except ImportError:
         system_configs,
         validate_ddr_fields,
         validate_hw_info,
+    )
+    from dse.transform_compute_ii1 import (
+        ComputeII1Error,
+        transform_kernel_file_ii1,
     )
     from dse.transform_to_int import (
         MAX_AB_BITWIDTH,
@@ -230,12 +238,17 @@ def point_name(point: tuple[int, int, int]) -> str:
 def point_dir_name(
     point: tuple[int, int, int],
     precision_request: PrecisionRequest | None = None,
+    *,
+    from_float: bool = False,
+    compute_ii1: bool = False,
 ) -> str:
     base = point_name(point)
+    ii1_suffix = "_ii1" if compute_ii1 else ""
     if precision_request is None:
-        return base
+        return f"{base}{ii1_suffix}"
     spec = precision_request.resolve(gemm_k=point[2])
-    return f"{base}_a{spec.a_bits}_b{spec.b_bits}_c{spec.c_bits}"
+    from_float_suffix = "_from_float" if from_float else ""
+    return f"{base}_a{spec.a_bits}_b{spec.b_bits}_c{spec.c_bits}{from_float_suffix}{ii1_suffix}"
 
 
 def make_input_kernel(point: tuple[int, int, int]) -> str:
@@ -457,12 +470,17 @@ def resolve_output_dir(
     architecture: str,
     device: str,
     from_float: bool = False,
+    compute_ii1: bool = False,
 ) -> Path:
     if output_dir is not None:
         return output_dir
     if precision_label == "float32":
+        if compute_ii1:
+            return DSE_DIR / "builds_ii1" / architecture / device
         return BUILD_DIR / architecture / device
     suffix = "_from_float" if from_float else ""
+    if compute_ii1:
+        suffix += "_ii1"
     return DSE_DIR / f"builds_{precision_label}{suffix}" / architecture / device
 
 
@@ -543,6 +561,8 @@ def create_build(
     *,
     output_root: Path = BUILD_DIR,
     precision_request: PrecisionRequest | None = None,
+    from_float: bool = False,
+    compute_ii1: bool = False,
     hw_info: dict[str, object] | None = None,
     hw_info_path: Path | None = None,
     architecture: str = "versal",
@@ -550,7 +570,12 @@ def create_build(
     clock_mhz: float | None = None,
     hls_clock_mhz: float | None = None,
 ) -> tuple[Path, str]:
-    dir_name = point_dir_name(point, precision_request)
+    dir_name = point_dir_name(
+        point,
+        precision_request,
+        from_float=from_float,
+        compute_ii1=compute_ii1,
+    )
     build_dir = output_root / dir_name
     datatype_type = "integer" if precision_request is not None else "floating"
     template_dir = resolve_template_dir(
@@ -601,9 +626,12 @@ def create_build(
             build_dir,
             build_dir,
             spec=resolved_spec,
+            compute_ii1=compute_ii1,
             force=force,
         )
         resolved_label = resolved_spec.name
+    elif compute_ii1:
+        transform_kernel_file_ii1(src_dir / "kernel_nlp.cpp")
 
     design_metadata: dict[str, object] = {
         "Experiment": dir_name,
@@ -626,6 +654,10 @@ def create_build(
         design_metadata["datatype_input_b_bits"] = resolved_spec.b_bits
         design_metadata["datatype_output_bits"] = resolved_spec.c_bits
         design_metadata["datatype_accum_bits"] = resolved_spec.c_bits
+        if from_float:
+            design_metadata["from_float"] = True
+    if compute_ii1:
+        design_metadata["compute_ii1"] = True
     if clock_mhz is not None:
         design_metadata["clock"] = clock_mhz
     if hls_clock_mhz is not None:
@@ -694,6 +726,16 @@ def main() -> int:
             "When generating integer builds, run (or reuse) Prometheus in float32 "
             "mode (dse/generated/gemm_I_J_K) and apply transform_to_int afterward "
             "instead of invoking the integer-aware Prometheus compiler."
+        ),
+    )
+    parser.add_argument(
+        "--ii1",
+        "--compute-ii1",
+        dest="compute_ii1",
+        action="store_true",
+        help=(
+            "Rewrite compute '#pragma HLS pipeline II = 2' pragmas to 'II = 1' "
+            "inside compute functions (works for both float32 and integer builds)."
         ),
     )
     parser.add_argument(
@@ -803,6 +845,7 @@ def main() -> int:
         architecture=architecture,
         device=device_name,
         from_float=args.from_float and precision_request is not None,
+        compute_ii1=args.compute_ii1,
     )
     succeeded: list[str] = []
     failed: list[tuple[str, str]] = []
@@ -810,8 +853,18 @@ def main() -> int:
     for point in dict.fromkeys(GEMM_TRIPLETS):
         base_name = point_name(point)
         prom_dir_name = point_dir_name(point, prometheus_precision)
-        dir_name = point_dir_name(point, precision_request)
-        mode_note = " via float32 + transform_to_int" if (args.from_float and precision_request is not None) else ""
+        dir_name = point_dir_name(
+            point,
+            precision_request,
+            from_float=args.from_float,
+            compute_ii1=args.compute_ii1,
+        )
+        mode_parts: list[str] = []
+        if args.from_float and precision_request is not None:
+            mode_parts.append("via float32 + transform_to_int")
+        if args.compute_ii1:
+            mode_parts.append("compute II=1")
+        mode_note = (" " + ", ".join(mode_parts)) if mode_parts else ""
         print(f"[gemm-dse] generating {dir_name} ({precision_label}{mode_note})", flush=True)
 
         try:
@@ -828,6 +881,8 @@ def main() -> int:
                 args.force,
                 output_root=output_root,
                 precision_request=precision_request,
+                from_float=args.from_float,
+                compute_ii1=args.compute_ii1,
                 hw_info=hw_info,
                 hw_info_path=hw_info_path,
                 architecture=architecture,
@@ -835,7 +890,7 @@ def main() -> int:
                 clock_mhz=args.clock,
                 hls_clock_mhz=args.hls_clock,
             )
-        except (DseError, TransformError, OSError, subprocess.CalledProcessError) as exc:
+        except (DseError, TransformError, ComputeII1Error, OSError, subprocess.CalledProcessError) as exc:
             message = f"{type(exc).__name__}: {exc}"
             failed.append((dir_name, message))
             print(
