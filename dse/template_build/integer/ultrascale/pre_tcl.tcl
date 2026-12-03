@@ -1,0 +1,5 @@
+config_interface -m_axi_conservative_mode=1
+config_interface -m_axi_addr64
+config_interface -m_axi_auto_max_ports=0
+config_export -format ip_catalog -ipname kernel_trmm
+config_compile -unsafe_math_optimizations

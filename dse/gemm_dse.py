@@ -516,6 +516,26 @@ def patch_build_hw_config(
             )
 
 
+def resolve_template_dir(
+    *,
+    architecture: str = "versal",
+    datatype_type: str = "floating",
+) -> Path:
+    """Resolve the architecture- and precision-specific template_build directory."""
+    candidates = (
+        TEMPLATE_DIR / datatype_type / architecture,
+        TEMPLATE_DIR / architecture,
+        TEMPLATE_DIR,
+    )
+    for candidate in candidates:
+        if (candidate / "Makefile").is_file():
+            return candidate
+    raise DseError(
+        f"Template build directory not found for datatype={datatype_type!r}, "
+        f"architecture={architecture!r} under {TEMPLATE_DIR}"
+    )
+
+
 def create_build(
     point: tuple[int, int, int],
     prometheus_output: Path,
@@ -532,16 +552,19 @@ def create_build(
 ) -> tuple[Path, str]:
     dir_name = point_dir_name(point, precision_request)
     build_dir = output_root / dir_name
+    datatype_type = "integer" if precision_request is not None else "floating"
+    template_dir = resolve_template_dir(
+        architecture=architecture,
+        datatype_type=datatype_type,
+    )
 
-    if not TEMPLATE_DIR.is_dir():
-        raise DseError(f"Template directory not found: {TEMPLATE_DIR}")
     if build_dir.exists():
         if not force:
             raise DseError(f"{build_dir} already exists; use --force")
         shutil.rmtree(build_dir)
 
     output_root.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(TEMPLATE_DIR, build_dir)
+    shutil.copytree(template_dir, build_dir)
 
     src_dir = build_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
@@ -594,7 +617,7 @@ def create_build(
         "SLR": SLR,
         "DSP_budget": DSP,
         "ON_CHIP_MEM_SIZE": ON_CHIP_MEM_SIZE,
-        "template_build": str(TEMPLATE_DIR.resolve()),
+        "template_build": str(template_dir.resolve()),
     }
     if hw_info_path is not None:
         design_metadata["hw_info_json"] = str(hw_info_path)

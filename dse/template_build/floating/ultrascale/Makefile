@@ -1,15 +1,20 @@
 #
-# Project: GEMM on VCK190 base DFX platform
+# Project: Prometheus GEMM (floating, UltraScale)
 #
 
 SHELL := /bin/bash
 
 ############################## Help Section ##############################
-.PHONY: help all_full clean cleanall test run build host xclbin emconfig hls all
+.PHONY: help all_full all_relink all_retiming all_retiming_full clean cleanall test run build host xclbin emconfig hls all
 
 help::
 	@echo "Makefile Usage:"
 	@echo "  make all TARGET=<sw_emu/hw_emu/hw> HOST_ARCH=<aarch64/x86> [DEVICE=<platform.xpfm>] [EDGE_COMMON_SW=<versal common image path>]"
+	@echo ""
+	@echo "  make all_retiming: start or resume link attempts from runs.csv."
+	@echo "  make all_retiming_full: same retiming attempts, without final report cleanup."
+	@echo "  make report: preserve build reports and remove .ipcache."
+	@echo "  make reuse_report: preserve build reports and keep .ipcache."
 	@echo ""
 	@echo "  make hls TARGET=<sw_emu/hw_emu/hw> [DEVICE=<platform.xpfm>]"
 	@echo "      Run HLS (compile only) and produce kernel .xo(s) only."
@@ -30,7 +35,7 @@ help::
 
 ############################## Project Variables ##############################
 TARGET     ?= hw
-HOST_ARCH  ?= aarch64
+HOST_ARCH  ?= x86
 
 # Default platform (as requested)
 PLATFORM_REPO_PATHS ?= /opt/Xilinx/Vitis/2023.2/base_platforms
@@ -112,6 +117,7 @@ KERNEL_INC_FLAGS += -I$(KERNEL_DIR)
 CXXFLAGS += -Wall -O0 -g -std=c++17 -fmessage-length=0
 INC_FLAGS += -I./ -I./$(KERNEL_DIR) -I./$(HOST_DIR)
 
+
 # x86 vs aarch64 host toolchain setup
 ifeq ($(HOST_ARCH), x86)
 
@@ -177,6 +183,33 @@ endif
 ############################## Targets ##############################
 all_full: check-devices $(EXECUTABLE) $(BINARY_CONTAINERS) emconfig
 
+# Start a fresh link and package with the compiled .xo and IP cache.
+all_relink:
+	@rm -f "$(LINK_OUTPUT)" "$(FINAL_XCLBIN)"
+	@rm -rf "$(TEMP_DIR)/link" "$(TEMP_DIR)/reports/link" "$(TEMP_DIR)/logs/link"
+	@$(MAKE) all_full || { status=$$?; rm -f "$(FINAL_XCLBIN)"; exit $$status; }
+
+all_retiming all_retiming_full:
+	+@set -e; \
+	read -r flags _ <<< "$$MAKEFLAGS"; \
+	case "$$flags" in -*) ;; *q*) exit 1 ;; *[nt]*) exit 0 ;; esac; \
+	while :; do \
+		strategy=$$(python3 tools/all_retiming.py prepare "$(LINK_CFG)" "$(KERNEL_NAME).ap_clk"); \
+		case "$$strategy" in \
+			default) config="$(LINK_CFG)" ;; \
+			succeeded) result=0; break ;; \
+			exhausted) result=2; break ;; \
+			*) echo "ERROR: Invalid retiming decision: $$strategy" >&2; exit 2 ;; \
+		esac; \
+		status=0; \
+		$(MAKE) LINK_CFG="$$config" all_relink || status=$$?; \
+		python3 tools/all_retiming.py record "$$status" "$(TEMP_DIR)/reports" "$(LINK_OUTPUT)"; \
+		if [ "$$status" -eq 0 ]; then result=0; break; fi; \
+		$(MAKE) reuse_report; \
+	done; \
+	if [ "$@" = all_retiming ]; then $(MAKE) report; fi; \
+	exit "$$result"
+
 all:
 	@$(MAKE) all_full; \
 	RET=$$?; \
@@ -222,8 +255,12 @@ $(KERNEL_XO): $(KERNEL_SRCS) $(KERNEL_DEPS) | $(TEMP_DIR)
 	$(VPP) $(VPP_FLAGS) -c -k $(KERNEL_NAME) --config $(KERNEL_CFG) --temp_dir $(TEMP_DIR) $(KERNEL_INC_FLAGS) -o $@ $(KERNEL_SRCS)
 endif
 
-$(LINK_OUTPUT): $(KERNEL_XO) | $(BUILD_DIR)
-	$(VPP) $(VPP_FLAGS) -l --config $(LINK_CFG) --temp_dir $(TEMP_DIR) $(VPP_LDFLAGS) -o $@ $^
+$(LINK_OUTPUT): $(KERNEL_XO) $(LINK_CFG) | $(BUILD_DIR)
+	$(VPP) $(VPP_FLAGS) -l --config "$(LINK_CFG)" --temp_dir $(TEMP_DIR) $(VPP_LDFLAGS) -o $@ $< || { \
+		status=$$?; \
+		rm -f "$@"; \
+		exit $$status; \
+	}
 
 # Keep a stable “final” xclbin name in BUILD_DIR
 # For x86: optionally run v++ -p to create a packaged xclbin (still useful for emu)
@@ -240,8 +277,9 @@ endif
 
 ############################## Host Rules ##############################
 HOST_OBJS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(HOST_SRCS))
+HOST_DEPS := $(wildcard $(HOST_DIR)/*.h) $(wildcard $(KERNEL_DIR)/*.h) $(wildcard $(KERNEL_DIR)/*.hpp)
 
-$(BUILD_DIR)/%.o: %.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: %.cpp $(HOST_DEPS) | $(BUILD_DIR)
 	mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(INC_FLAGS) -c -o $@ $<
 
@@ -332,16 +370,16 @@ endif
 clean:
 	-$(RMDIR) $(EXECUTABLE) $(HOST_OBJS)
 	-$(RMDIR) profile_* TempConfig system_estimate.xtxt *.rpt *.csv
-	-$(RMDIR) *v++* .Xil emconfig.json dltmp* xmltmp* *.log *.jou *.wcfg *.wdb
+	-$(RMDIR) *v++* .Xil emconfig.json dltmp* xmltmp* *.log *.jou *.wcfg *.wdb .run
 	-$(RMDIR) $(TEMP_DIR) $(BUILD_DIR)
 
 cleanall: clean
 	-$(RMDIR) build_dir* package.* _x* emulation qemu-memory-* sd_card* *.xclbin.run_summary
-	-$(RMDIR) run_app.sh run_app.log *.link.xclbin .ipcache
+	-$(RMDIR) run_app.sh run_app.log *.link.xclbin $(if $(filter 1,$(KEEP_IPCACHE)),,.ipcache)
 
 ############################## Report Generation Target ##############################
-.PHONY: report
-report:
+.PHONY: report reuse_report
+report reuse_report:
 	@echo "========================================================="
 	@echo " Backing up requested reports and outputs..."
 	@echo "========================================================="
@@ -368,6 +406,17 @@ report:
 	@cp -a -r $(TEMP_DIR)/reports .report_backup/$(TEMP_DIR)/ 2>/dev/null || true
 	@cp -a -r $(TEMP_DIR)/logs .report_backup/$(TEMP_DIR)/ 2>/dev/null || true
 
+	@# Back up the run history and report/log archives for every platform.
+	@if [ -f runs.csv ]; then cp -a -- runs.csv .report_backup/; fi
+	@set -e; for path in "$(TEMP_DIR)"/reports_default_* "$(TEMP_DIR)"/logs_default_*; do \
+		[ ! -d "$$path" ] || cp -a -- "$$path" ".report_backup/$(TEMP_DIR)/"; \
+	done
+	@set -e; for path in _x*/reports_default_* _x*/logs_default_*; do \
+		[ -d "$$path" ] || continue; \
+		[ "$$(dirname -- "$$path")" -ef "$(TEMP_DIR)" ] && continue; \
+		cp -a --parents -- "$$path" .report_backup/; \
+	done
+
 	@# 4c) Backup kernel_nlp.xclbin.info
 	@cp -a $(TEMP_DIR)/link/int/$(KERNEL_NAME).xclbin.info .report_backup/$(TEMP_DIR)/link/int/ 2>/dev/null || true
 
@@ -376,9 +425,9 @@ report:
 	@cp -a $(TEMP_DIR)/$(KERNEL_NAME)/$(KERNEL_NAME)/$(KERNEL_NAME)/solution/syn/report/csynth.rpt .report_backup/$(TEMP_DIR)/$(KERNEL_NAME)/$(KERNEL_NAME)/$(KERNEL_NAME)/solution/syn/report/ 2>/dev/null || true
 
 	@echo "========================================================="
-	@echo " Running cleanall to remove other generated files..."
+	@echo " Running cleanall ($(if $(filter reuse_report,$@),keeping,removing) .ipcache)..."
 	@echo "========================================================="
-	@$(MAKE) cleanall
+	@$(MAKE) KEEP_IPCACHE=$(if $(filter reuse_report,$@),1,0) cleanall
 
 	@echo "========================================================="
 	@echo " Restoring preserved files..."
@@ -389,10 +438,16 @@ report:
 	@cp -a .report_backup/$(BUILD_DIR)/* $(BUILD_DIR)/ 2>/dev/null || true
 	@cp -a .report_backup/$(notdir $(EXECUTABLE)) ./ 2>/dev/null || true
 	@cp -a .report_backup/v++_$(KERNEL_NAME)*.log ./ 2>/dev/null || true
+	@if [ -f .report_backup/runs.csv ]; then cp -a -- .report_backup/runs.csv ./; fi
 
 	@# Restore reports and nested paths
-	@mkdir -p $(TEMP_DIR)
-	@cp -a -r .report_backup/$(TEMP_DIR)/* $(TEMP_DIR)/ 2>/dev/null || true
+	@mkdir -p "$(TEMP_DIR)"
+	@cp -a -- ".report_backup/$(TEMP_DIR)"/* "$(TEMP_DIR)/"
+	@set -e; for dir in .report_backup/_x*; do \
+		[ -d "$$dir" ] || continue; \
+		[ "$$dir" -ef ".report_backup/$(TEMP_DIR)" ] && continue; \
+		cp -a -- "$$dir" ./; \
+	done
 
 	@# Cleanup the temp backup
 	@rm -rf .report_backup
