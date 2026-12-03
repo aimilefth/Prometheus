@@ -471,6 +471,7 @@ def patch_build_hw_config(
     *,
     hw_info: dict[str, object],
     architecture: str,
+    device: str | None = None,
     clock_mhz: float | None = None,
     hls_clock_mhz: float | None = None,
 ) -> None:
@@ -484,7 +485,12 @@ def patch_build_hw_config(
 
         makefile = build_dir / "Makefile"
         if makefile.is_file():
-            patch_makefile_device(makefile, str(device_path), architecture=architecture)
+            patch_makefile_device(
+                makefile,
+                str(device_path),
+                architecture=architecture,
+                device=device,
+            )
 
     memory_targets = hw_info.get("MEMORY_TARGETS")
     if isinstance(memory_targets, dict) and memory_targets:
@@ -557,6 +563,7 @@ def create_build(
                 build_dir,
                 hw_info=hw_info,
                 architecture=architecture,
+                device=device,
                 clock_mhz=clock_mhz,
                 hls_clock_mhz=hls_clock_mhz,
             )

@@ -217,6 +217,7 @@ def patch_makefile_device(
     makefile_path: Path,
     device_path: str,
     architecture: str | None = None,
+    device: str | None = None,
 ) -> None:
     """Patch `DEVICE ?= ...` (and optionally `HOST_ARCH ?= ...`) in Makefile."""
     text = makefile_path.read_text(encoding="utf-8", errors="replace")
@@ -230,8 +231,13 @@ def patch_makefile_device(
     if count == 0:
         raise ValueError(f"Could not find `DEVICE ?= ...` in {makefile_path}")
 
-    if architecture is not None:
-        host_arch = "x86" if architecture == "ultrascale" else "aarch64"
+    if architecture is not None or device is not None:
+        dev_lower = (device or "").lower()
+        is_x86_card = (
+            dev_lower.startswith(("u55c", "u200", "u250", "u280", "u50"))
+            or (architecture == "ultrascale" and not dev_lower.startswith("zcu"))
+        )
+        host_arch = "x86" if is_x86_card else "aarch64"
         new_text, _ = re.subn(
             r"^(\s*HOST_ARCH\s*\?=\s*).*$",
             lambda match: f"{match.group(1)}{host_arch}",

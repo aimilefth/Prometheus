@@ -172,7 +172,7 @@ def get_profile_latency_stats(summary_path):
 
             if (
                 row.get("Kernel") == "kernel_nlp"
-                or row.get("Compute Unit") == "kernel_nlp"
+                or row.get("Compute Unit", "").startswith("kernel_nlp")
             ):
                 minimum_ms = float(
                     row["Minimum Time (ms)"].strip()

@@ -1,0 +1,21 @@
+{
+  "architecture": "ultrascale",
+  "device": "zcu104",
+  "DEVICE_PATH": "/tools/Xilinx/2025.2/Vitis/base_platforms/xilinx_vck190_base_dfx_202520_1/xilinx_vck190_base_dfx_202520_1.xpfm",
+  "MEMORY_TARGETS": {
+    "inA": "HP0",
+    "inB": "HP1",
+    "outC": "HP2"
+  },
+  "BRAM18K": 624,
+  "DSP": 1728,
+  "FF": 449069,
+  "LUT": 225017,
+  "URAM": 96,
+  "ddr_latency": 64,
+  "ddr_A_port_bw_GBs": 12.8,
+  "ddr_B_port_bw_GBs": 12.8,
+  "ddr_C_port_bw_GBs": 12.8,
+  "ddr_bw_GBs": 19.2,
+  "_comment": "Due to dfx platform issues, actual available resources are 600 BRAMs and 1656 DSPs"
+}

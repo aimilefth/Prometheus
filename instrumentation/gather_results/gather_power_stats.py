@@ -60,8 +60,7 @@ def gather_power_stats(power_csv):
     Gather average power statistics for each experiment.
 
     For every valid power sample:
-      total_power = FMC_Power + Transceiver_Power + PL_Power
-                    + System_Power + FPD_Power + LPD_Power
+      total_power = sum of all device power columns
 
     Then calculate, per experiment:
       - the average of each individual power rail/category
@@ -88,7 +87,7 @@ def gather_power_stats(power_csv):
         errors='coerce'
     )
 
-    # A total-power sample is only meaningful when all six values are present.
+    # A total-power sample is only meaningful when all power values are present.
     invalid_rows = df[POWER_DATA_COLUMNS].isna().any(axis=1)
     if invalid_rows.any():
         print(
@@ -112,7 +111,7 @@ def gather_power_stats(power_csv):
         .reset_index()
     )
 
-    # Make it explicit that the six source power columns now contain averages.
+    # Make it explicit that the source power columns now contain averages.
     df_stats.rename(
         columns={
             column: f'average_{column}'

@@ -2,6 +2,7 @@
 import os
 import csv
 import argparse
+import math
 import pandas as pd
 
 
@@ -68,7 +69,48 @@ def _to_int_if_whole(value):
     return int(value) if value.is_integer() else value
 
 
-def parse_summary_csv(csv_path):
+def _valid_latencies(values):
+    return (
+        values is not None
+        and len(values) == 3
+        and all(v is not None and math.isfinite(v) and v > 0 for v in values)
+        and values[0] <= values[1] <= values[2]
+    )
+
+
+def _resolve_transfer_arg(kernel_arg, port_name):
+    """Map Prometheus XRT Kernel Arguments or VEK280 AXI port names to A/B/C."""
+    arg_map = {
+        'vA_for_task1': 'A',
+        'vB_for_task1': 'B',
+        'vC_for_task1': 'C',
+        'inA': 'A',
+        'inB': 'B',
+        'outC': 'C',
+    }
+    if kernel_arg in arg_map:
+        return arg_map[kernel_arg]
+
+    # VEK280 summaries leave Kernel Arguments empty; identify the buffers
+    # from the AXI port name instead.
+    if port_name:
+        port_suffix = port_name.split('/')[-1]
+        port_map = {
+            'm_axi_kernel_vA_for_task1': 'A',
+            'm_axi_kernel_vB_for_task1': 'B',
+            'm_axi_kernel_vC_for_task1': 'C',
+            'm_axi_gmem0': 'A',
+            'm_axi_gmem1': 'B',
+            'm_axi_gmem2': 'C',
+        }
+        if port_suffix in port_map:
+            return port_map[port_suffix]
+
+    return ''
+
+
+def parse_summary_csv(csv_path, expected_number_of_calls=None,
+                      benchmark_kernel_us=None):
     """
     Parses summary.csv and extracts:
 
@@ -79,10 +121,10 @@ def parse_summary_csv(csv_path):
         - Maximum Time (ms)
 
       Data Transfer: Kernels to Global Memory:
-        - inA, inB and outC transfer statistics
+        - A (vA_for_task1), B (vB_for_task1), and C (vC_for_task1) transfer statistics
 
     Compute-unit latency values are converted from milliseconds to microseconds.
-    Per-port transfer counts are divided by the compute-unit Number Of Calls.
+    Per-port transfer counts are divided by the selected Number Of Calls.
     """
     try:
         with open(csv_path, 'r', encoding='utf-8', errors='replace') as f:
@@ -121,7 +163,9 @@ def parse_summary_csv(csv_path):
             values = [v.strip() for v in _read_csv_row(lines[row_idx])]
             row = dict(zip(headers, values))
 
-            if row.get('Kernel') == 'kernel_nlp' or row.get('Compute Unit') == 'kernel_nlp':
+            kernel_name = row.get('Kernel', '')
+            compute_unit = row.get('Compute Unit', '')
+            if kernel_name == 'kernel_nlp' or compute_unit.startswith('kernel_nlp'):
                 number_of_calls = int(float(row['Number Of Calls']))
 
                 stats.update({
@@ -142,6 +186,62 @@ def parse_summary_csv(csv_path):
             f"  -> [WARNING] Could not parse Compute Unit Utilization "
             f"from {csv_path}: {e}"
         )
+
+    latency_keys = (
+        'profile_minimum_latency_(us)',
+        'profile_average_latency_(us)',
+        'profile_maximum_latency_(us)',
+    )
+    calls_mismatch = (
+        expected_number_of_calls is not None
+        and number_of_calls != expected_number_of_calls
+    )
+
+    if calls_mismatch or not _valid_latencies([stats.get(k) for k in latency_keys]):
+        if calls_mismatch:
+            print(
+                f"  -> [WARNING] Compute Unit Number Of Calls "
+                f"({number_of_calls}) != expected ({expected_number_of_calls})"
+            )
+
+        try:
+            wait_line = next(
+                line for line in lines
+                if line.startswith('ENTRY:xrt::run::wait,')
+            )
+            wait_values = _read_csv_row(wait_line.strip()[6:])
+            wait_calls = int(float(wait_values[1]))
+            wait_latencies = [_to_float(v) * 1000.0 for v in wait_values[3:6]]
+        except (StopIteration, IndexError, ValueError) as e:
+            print(
+                f"  -> [WARNING] Could not parse xrt::run::wait "
+                f"from {csv_path}: {e}"
+            )
+            wait_calls = None
+            wait_latencies = None
+
+        if calls_mismatch or number_of_calls is None:
+            number_of_calls = (
+                wait_calls if wait_calls is not None and wait_calls > 0 else None
+            )
+            if number_of_calls is not None:
+                stats['profile_runs'] = number_of_calls
+            else:
+                stats.pop('profile_runs', None)
+
+        if _valid_latencies(wait_latencies):
+            stats.update(dict(zip(latency_keys, wait_latencies)))
+            print("  -> [SANITIZED] Using xrt::run::wait latencies")
+        elif (benchmark_kernel_us is not None
+              and math.isfinite(benchmark_kernel_us) and benchmark_kernel_us > 0):
+            stats.update({k: benchmark_kernel_us for k in latency_keys})
+            print("  -> [SANITIZED] Using lat_kernel_us for min/average/max")
+        else:
+            for k in latency_keys:
+                stats.pop(k, None)
+            print("  -> [WARNING] No valid profile latency fallback available")
+
+        stats['_latency_adjusted'] = _valid_latencies([stats.get(k) for k in latency_keys])
 
     # ------------------------------------------
     # Data Transfer: Kernels to Global Memory
@@ -172,9 +272,12 @@ def parse_summary_csv(csv_path):
             values = [v.strip() for v in _read_csv_row(lines[row_idx])]
             row = dict(zip(headers, values))
 
-            kernel_arg = row.get('Kernel Arguments', '')
-            if kernel_arg in {'inA', 'inB', 'outC'}:
-                transfer_rows[kernel_arg] = row
+            matrix_name = _resolve_transfer_arg(
+                row.get('Kernel Arguments', ''),
+                row.get('Compute Unit/Port Name', ''),
+            )
+            if matrix_name:
+                transfer_rows[matrix_name] = row
 
             row_idx += 1
 
@@ -192,18 +295,12 @@ def parse_summary_csv(csv_path):
                 "cannot be normalized."
             )
     else:
-        arg_to_name = {
-            'inA': 'A',
-            'inB': 'B',
-            'outC': 'C',
-        }
-
-        for kernel_arg, matrix_name in arg_to_name.items():
-            row = transfer_rows.get(kernel_arg)
+        for matrix_name in ('A', 'B', 'C'):
+            row = transfer_rows.get(matrix_name)
 
             if row is None:
                 print(
-                    f"  -> [WARNING] Transfer row for {kernel_arg} "
+                    f"  -> [WARNING] Transfer row for {matrix_name} "
                     f"was not found in {csv_path}"
                 )
                 continue
@@ -227,7 +324,7 @@ def parse_summary_csv(csv_path):
             except (KeyError, ValueError) as e:
                 print(
                     f"  -> [WARNING] Could not parse transfer row for "
-                    f"{kernel_arg} in {csv_path}: {e}"
+                    f"{matrix_name} in {csv_path}: {e}"
                 )
 
     return stats if stats else None
@@ -286,7 +383,15 @@ def main():
         action='store_true',
         help="Keep base-CSV experiments and existing stats not updated by this run."
     )
+    parser.add_argument(
+        '--number-of-calls',
+        type=int,
+        help="Expected Number Of Calls in Compute Unit Utilization."
+    )
     args = parser.parse_args()
+
+    if args.number_of_calls is not None and args.number_of_calls <= 0:
+        parser.error("--number-of-calls must be positive")
 
     if not os.path.isdir(args.runs_dir):
         print(f"[Error] Directory '{args.runs_dir}' does not exist.")
@@ -340,29 +445,16 @@ def main():
             exp_stats.update(benchmark_data)
 
         if os.path.exists(summary_path):
-            profile_data = parse_summary_csv(summary_path)
+            profile_data = parse_summary_csv(
+                summary_path, args.number_of_calls, exp_stats.get('lat_kernel_us')
+            )
             if profile_data:
+                latency_adjustments += int(
+                    profile_data.pop('_latency_adjusted', False)
+                )
                 exp_stats.update(profile_data)
         else:
             print(f"  -> [MISSING] summary.csv not found: {summary_path}")
-
-        if (
-            'profile_average_latency_(us)' in exp_stats
-            and 'profile_minimum_latency_(us)' in exp_stats
-            and 'lat_kernel_us' in exp_stats
-            and exp_stats['profile_average_latency_(us)']
-            < exp_stats['profile_minimum_latency_(us)']
-        ):
-            old_average = exp_stats['profile_average_latency_(us)']
-            exp_stats['profile_average_latency_(us)'] = exp_stats['lat_kernel_us']
-            latency_adjustments += 1
-            print(
-                f"  -> [SANITIZED] profile_average_latency_(us) "
-                f"{old_average:.3f} < profile_minimum_latency_(us) "
-                f"{exp_stats['profile_minimum_latency_(us)']:.3f}; "
-                f"using lat_kernel_us "
-                f"{exp_stats['lat_kernel_us']:.3f}"
-            )
 
         # Retain the experiment whenever at least benchmark or profile data
         # was parsed successfully.

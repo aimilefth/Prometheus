@@ -68,7 +68,7 @@ SSH_TIMEOUT_EXTRA_SECONDS_DEFAULT = 300
 
 # Extra time beyond the expected workload duration before the remote process
 # is forcibly terminated.
-REMOTE_TIMEOUT_EXTRA_SECONDS_DEFAULT = 64
+REMOTE_TIMEOUT_EXTRA_SECONDS_DEFAULT = 100
 REMOTE_KILL_GRACE_SECONDS = 5
 
 POWER_DATA_COLUMNS = None
