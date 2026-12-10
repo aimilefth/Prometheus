@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import re
+import csv
 import sys
 import argparse
 from collections import defaultdict
@@ -28,6 +29,7 @@ except ImportError:
 
 
 DEVICE_CHOICES = sorted(discover_device_hw_info_paths().keys())
+VALID_VIVADO_CONFIGS = ('default', 'congestion', 'timing')
 
 
 # ==========================================
@@ -254,6 +256,32 @@ def parse_impl_report(rpt_filepath, prefix):
                 stats_pct[f'{prefix}_DSP_pct'] = clean_number(cols[5], float)
 
     return {**stats_abs, **stats_pct}
+
+
+def parse_vivado_config(runs_csv_filepath):
+    """
+    Parses runs.csv produced by tools/all_retiming.py and extracts the
+    winning Vivado link configuration ('default', 'congestion', or 'timing').
+    """
+    winning_strategy = None
+    with open(runs_csv_filepath, 'r', encoding='utf-8-sig', newline='') as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames or 'strategy' not in reader.fieldnames:
+            raise ValueError("runs.csv is missing required 'strategy' column")
+        for row in reader:
+            status = (row.get('status') or '').strip().lower()
+            strategy = (row.get('strategy') or '').strip().lower()
+            if status == 'succeeded':
+                if strategy not in VALID_VIVADO_CONFIGS:
+                    raise ValueError(
+                        f"Unexpected vivado_config strategy '{strategy}' in runs.csv; "
+                        f"expected one of {', '.join(VALID_VIVADO_CONFIGS)}"
+                    )
+                winning_strategy = strategy
+
+    if winning_strategy is None:
+        return {}
+    return {'vivado_config': winning_strategy}
 
 
 def parse_timing_summary(rpt_filepath):
@@ -645,7 +673,21 @@ def main():
         else:
             print(f"  -> [MISSING] Timing summary report not found: {timing_rpt}")
 
-        # 5. Optional post-route hierarchical utilization
+        # 5. Vivado link configuration from runs.csv
+        runs_csv = os.path.join(exp_dir, 'runs.csv')
+        if os.path.isfile(runs_csv):
+            try:
+                vivado_stats = parse_vivado_config(runs_csv)
+                if vivado_stats:
+                    exp_stats.update(vivado_stats)
+                else:
+                    print(f"  -> [WARNING] No succeeded run in runs.csv: {runs_csv}")
+            except Exception as e:
+                print(f"  -> [WARNING] Error parsing runs.csv: {e}")
+        else:
+            print(f"  -> [MISSING] runs.csv not found: {runs_csv}")
+
+        # 6. Optional post-route hierarchical utilization
         if args.verbose:
             hierarchy_rpt = os.path.join(
                 base_vitis_dir, 'reports', 'link', 'post_impl', 'utilization.rpt'
@@ -671,7 +713,12 @@ def main():
 
         for col in df_new.columns:
             if col not in df_final.columns:
-                df_final[col] = pd.NA
+                df_final[col] = pd.Series(pd.NA, index=df_final.index, dtype='object')
+            elif (
+                df_final[col].isna().all()
+                and df_final[col].dtype != df_new[col].dtype
+            ):
+                df_final[col] = df_final[col].astype('object')
 
         df_final.update(df_new)
         df_final.reset_index(inplace=True)

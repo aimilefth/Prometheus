@@ -52,6 +52,13 @@ GENERATED_COLUMNS = [
     "GEMM_K",
     "GFLOP",
     "est_latency_us",
+    "ideal_bytes",
+    "padded_ideal_bytes",
+    "optimal_arithmetic_intensity_flop_per_byte",
+    "pl_peak_gflops",
+    "clock_pl_peak_gflops",
+    "roofline_optimal_GFLOPs",
+    "clock_roofline_optimal_GFLOPs",
     "profile_GFLOPs",
     "latency_error_pct",
     "profile_GFLOPs/Watt",
@@ -75,9 +82,9 @@ GENERATED_COLUMNS = [
 ]
 
 
-def load_device_parameters(device: str, hw_info_file: Path | None = None) -> dict:
-    """Load device resources from hw_info.json or the configured device file."""
-    hw_info_path = resolve_hw_info_path(hw_info_json=hw_info_file, device=device)
+def load_device_parameters_from_hw_info(hw_info_path: Path) -> dict:
+    """Load device resources from an explicit hw_info JSON file path."""
+    hw_info_path = Path(hw_info_path).resolve()
     try:
         hw_info = load_hw_info(hw_info_path)
         validate_hw_info(
@@ -123,12 +130,68 @@ def load_device_parameters(device: str, hw_info_file: Path | None = None) -> dic
     }
 
 
-def numeric_column(df: pd.DataFrame, column: str) -> pd.Series:
-    """Return one column as numeric, or all-NaN if the column is missing."""
-    if column not in df.columns:
-        return pd.Series(np.nan, index=df.index, dtype="float64")
+def load_device_parameters(device: str, hw_info_file: Path | None = None) -> dict:
+    """Load device resources from hw_info.json or the configured device file."""
+    hw_info_path = resolve_hw_info_path(hw_info_json=hw_info_file, device=device)
+    return load_device_parameters_from_hw_info(hw_info_path)
 
-    return pd.to_numeric(df[column], errors="coerce")
+
+def numeric_column(
+    df: pd.DataFrame,
+    column: str,
+    fallback: float | pd.Series | None = None,
+) -> pd.Series:
+    """Return one column as numeric, optionally filling missing values from fallback."""
+    if column in df.columns:
+        series = pd.to_numeric(df[column], errors="coerce")
+    else:
+        series = pd.Series(np.nan, index=df.index, dtype="float64")
+    if fallback is not None:
+        series = series.fillna(fallback)
+    return series
+
+
+def padded_word_bitwidth_series(payload_bits: pd.Series) -> pd.Series:
+    """Round positive integer payload bitwidths up to power-of-two AXI word width (>= 8 bits)."""
+    values = payload_bits.to_numpy(dtype="float64", na_value=np.nan, copy=False)
+    valid = np.isfinite(values) & (values > 0) & (values % 1 == 0)
+    result = np.full(len(values), np.nan, dtype="float64")
+    if valid.any():
+        ints = values[valid].astype(np.int64)
+        _, exponents = np.frexp(ints - 1)
+        shifts = np.maximum(3, exponents)
+        result[valid] = np.ldexp(1.0, shifts)
+    return pd.Series(result, index=payload_bits.index, dtype="float64")
+
+
+def roofline_performance(
+    arithmetic_intensity: pd.Series,
+    memory_bandwidth_gbps: float,
+    pl_peak_gflops: float | pd.Series,
+) -> pd.Series:
+    """Return the roofline ceiling in GFLOP/s for an AI in FLOP/byte."""
+    result = pd.Series(np.nan, index=arithmetic_intensity.index, dtype="float64")
+    if isinstance(pl_peak_gflops, pd.Series):
+        peak = pd.to_numeric(pl_peak_gflops, errors="coerce").reindex(arithmetic_intensity.index)
+        valid = (
+            arithmetic_intensity.notna()
+            & np.isfinite(arithmetic_intensity)
+            & (arithmetic_intensity >= 0)
+            & peak.notna()
+            & np.isfinite(peak)
+            & (peak >= 0)
+        )
+        memory_roof = memory_bandwidth_gbps * arithmetic_intensity.loc[valid]
+        result.loc[valid] = np.minimum(memory_roof, peak.loc[valid])
+    else:
+        valid = (
+            arithmetic_intensity.notna()
+            & np.isfinite(arithmetic_intensity)
+            & (arithmetic_intensity >= 0)
+        )
+        memory_roof = memory_bandwidth_gbps * arithmetic_intensity.loc[valid]
+        result.loc[valid] = np.minimum(memory_roof, pl_peak_gflops)
+    return result
 
 
 def safe_divide(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
@@ -177,6 +240,110 @@ def add_design_stats(
 
     total_flops = 2.0 * gemm_i * gemm_j * gemm_k
     df["GFLOP"] = total_flops / 1e9
+
+    # Datatype-aware ideal/AXI-padded traffic and clock-aware roofline ceilings.
+    if "datatype_type" in df.columns:
+        is_integer = (
+            df["datatype_type"]
+            .fillna("")
+            .astype("string")
+            .str.strip()
+            .str.lower()
+            .eq("integer")
+        )
+    elif "precision" in df.columns:
+        is_integer = (
+            df["precision"]
+            .fillna("float32")
+            .astype("string")
+            .str.strip()
+            .str.lower()
+            .ne("float32")
+        )
+    else:
+        is_integer = pd.Series(False, index=df.index, dtype="bool")
+
+    a_bits = numeric_column(df, "datatype_input_a_bits", fallback=32.0)
+    b_bits = numeric_column(df, "datatype_input_b_bits", fallback=32.0)
+    c_bits = numeric_column(df, "datatype_output_bits", fallback=32.0)
+
+    a_bytes = a_bits / 8.0
+    b_bytes = b_bits / 8.0
+    c_bytes = c_bits / 8.0
+    a_axi_bytes = pd.Series(
+        np.where(is_integer, padded_word_bitwidth_series(a_bits) / 8.0, a_bytes),
+        index=df.index,
+        dtype="float64",
+    )
+    b_axi_bytes = pd.Series(
+        np.where(is_integer, padded_word_bitwidth_series(b_bits) / 8.0, b_bytes),
+        index=df.index,
+        dtype="float64",
+    )
+    c_axi_bytes = pd.Series(
+        np.where(is_integer, padded_word_bitwidth_series(c_bits) / 8.0, c_bytes),
+        index=df.index,
+        dtype="float64",
+    )
+
+    df["ideal_bytes"] = (
+        gemm_i * gemm_k * a_bytes
+        + gemm_k * gemm_j * b_bytes
+        + gemm_i * gemm_j * c_bytes
+    )
+    df["padded_ideal_bytes"] = (
+        gemm_i * gemm_k * a_axi_bytes
+        + gemm_k * gemm_j * b_axi_bytes
+        + gemm_i * gemm_j * c_axi_bytes
+    )
+    df["optimal_arithmetic_intensity_flop_per_byte"] = safe_divide(
+        total_flops,
+        df["ideal_bytes"],
+    )
+
+    default_floating_clock = float(
+        device_params.get("default_floating_clock_mhz", DEFAULT_FLOATING_FREQ_MHZ)
+    )
+    default_integer_clock = float(
+        device_params.get("default_integer_clock_mhz", DEFAULT_INTEGER_FREQ_MHZ)
+    )
+    default_clock_mhz = pd.Series(
+        np.where(is_integer, default_integer_clock, default_floating_clock),
+        index=df.index,
+        dtype="float64",
+    )
+    peak_floating = float(
+        device_params.get("pl_peak_gflops_floating", device_params["pl_peak_gflops"])
+    )
+    peak_integer = float(
+        device_params.get(
+            "pl_peak_gflops_integer",
+            peak_floating * default_integer_clock / default_floating_clock,
+        )
+    )
+    pl_peak_gflops = pd.Series(
+        np.where(is_integer, peak_integer, peak_floating),
+        index=df.index,
+        dtype="float64",
+    )
+    row_clock_mhz = numeric_column(df, "clock", fallback=default_clock_mhz)
+    clock_pl_peak_gflops = pl_peak_gflops * safe_divide(
+        row_clock_mhz,
+        default_clock_mhz,
+    )
+
+    df["pl_peak_gflops"] = pl_peak_gflops
+    df["clock_pl_peak_gflops"] = clock_pl_peak_gflops
+    df["roofline_optimal_GFLOPs"] = roofline_performance(
+        df["optimal_arithmetic_intensity_flop_per_byte"],
+        device_params["memory_bandwidth_gbps"],
+        pl_peak_gflops,
+    )
+    df["clock_roofline_optimal_GFLOPs"] = roofline_performance(
+        df["optimal_arithmetic_intensity_flop_per_byte"],
+        device_params["memory_bandwidth_gbps"],
+        clock_pl_peak_gflops,
+    )
 
     # Keep the design script standalone. If generate_estimation_stats.py was not
     # run first, derive the HLS latency estimate directly from the available CSV.
@@ -402,8 +569,12 @@ def main() -> None:
         f"{device_params['memory_bandwidth_gbps']:.3f} GB/s"
     )
     print(
-        f"  PL peak: "
-        f"{device_params['pl_peak_gflops']:.3f} GFLOP/s"
+        f"  PL peak (floating @ {device_params['default_floating_clock_mhz']:g} MHz): "
+        f"{device_params['pl_peak_gflops_floating']:.3f} GFLOP/s"
+    )
+    print(
+        f"  PL peak (integer @ {device_params['default_integer_clock_mhz']:g} MHz): "
+        f"{device_params['pl_peak_gflops_integer']:.3f} GFLOP/s"
     )
     print(
         f"  SRAM capacity: "

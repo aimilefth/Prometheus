@@ -38,7 +38,7 @@ class Job:
                 )
 
     def start(self):
-        """Starts the 'make all' process and initializes CSV if needed."""
+        """Starts 'make all_retiming' and initializes the memory CSV if needed."""
         log_path = os.path.join(self.project_dir, 'orchestrator_make.log')
         self.log_file = open(log_path, 'w')
 
@@ -62,7 +62,7 @@ class Job:
         # to kill the parent 'make' and all child processes ('v++',
         # 'vivado', etc.) cleanly.
         self.proc = subprocess.Popen(
-            ['make', 'all'],
+            ['make', 'all_retiming'],
             cwd=self.project_dir,
             stdout=self.log_file,
             stderr=subprocess.STDOUT,
@@ -71,16 +71,20 @@ class Job:
         self.start_time = time.time()
 
     def kill_and_report(self):
-        """Kills the job cleanly, marks CSV as KILLED, and runs 'make report'."""
+        """Terminates the job, marks the memory CSV as KILLED, and preserves the cache."""
         if self.proc and self.proc.poll() is None:
             logging.info(
                 f"[KILL] Terminating process group for '{self.name}'..."
             )
             try:
-                os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
-                self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+                os.killpg(self.proc.pid, signal.SIGTERM)
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                    self.proc.wait()
+            except ProcessLookupError:
+                self.proc.wait()
             except Exception as e:
                 logging.error(
                     f"[ERROR] Failed to cleanly kill '{self.name}': {e}"
@@ -95,21 +99,21 @@ class Job:
         self.proc = None
         self.start_time = None
 
-        logging.info(f"[REPORT] Running 'make report' for '{self.name}'...")
+        logging.info(f"[REPORT] Running 'make reuse_report' for '{self.name}'...")
         try:
             subprocess.run(
-                ['make', 'report'],
+                ['make', 'reuse_report'],
                 cwd=self.project_dir,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                check=False
+                check=True
             )
             logging.info(
-                f"[REPORT] 'make report' finished for '{self.name}'."
+                f"[REPORT] 'make reuse_report' finished for '{self.name}'."
             )
         except Exception as e:
             logging.error(
-                f"[ERROR] 'make report' failed for '{self.name}': {e}"
+                f"[ERROR] 'make reuse_report' failed for '{self.name}': {e}"
             )
 
     def get_runtime(self):
