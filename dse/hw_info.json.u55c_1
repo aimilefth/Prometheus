@@ -13,8 +13,10 @@
   "LUT": 386880,
   "URAM": 320,
   "ddr_latency": 64,
-  "ddr_A_port_bw_GBs": 15.2,
-  "ddr_B_port_bw_GBs": 15.2,
-  "ddr_C_port_bw_GBs": 15.2,
-  "ddr_bw_GBs": 45.6
+  "ddr_bw_GBs": 45.6,
+  "steady_state_port_A_bw_GBs": 15.2,
+  "steady_state_port_B_bw_GBs": 15.2,
+  "steady_state_port_C_bw_GBs": 15.2,
+  "default_floating_clock_MHz": 250.0,
+  "default_integer_clock_MHz": 350.0
 }

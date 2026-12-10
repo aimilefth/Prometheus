@@ -6,7 +6,9 @@ Matches the canonical GEMM_SA/analytical_model/dse/hw_info.json.<device> schema:
   - DEVICE_PATH: Vitis platform (.xpfm) path
   - MEMORY_TARGETS: port-to-memory mappings ({"inA", "inB", "outC"} or native port names)
   - BRAM18K, DSP, FF, LUT, URAM: FPGA resource capacities
-  - ddr_latency, ddr_A_port_bw_GBs, ddr_B_port_bw_GBs, ddr_C_port_bw_GBs, ddr_bw_GBs
+  - ddr_latency, ddr_bw_GBs, steady_state_port_{A,B,C}_bw_GBs
+  - Optional: steady_state_{2r,1r1w,2r1w}_bw_GBs, MiB_aware,
+    default_floating_clock_MHz, default_integer_clock_MHz
 """
 
 from __future__ import annotations
@@ -145,13 +147,40 @@ def validate_hw_info(
         )
 
 
+DEFAULT_FLOATING_CLOCK_MHZ = 250.0
+DEFAULT_INTEGER_CLOCK_MHZ = 350.0
+
+
+def optional_positive_float(hw_info: dict[str, Any], key: str) -> float | None:
+    """Return a validated positive finite float from hw_info, or None if omitted."""
+    raw = hw_info.get(key)
+    if raw is None:
+        return None
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{key} must be finite and positive")
+    return value
+
+
+def resolve_default_clock_mhz(
+    hw_info: dict[str, Any],
+    datatype_type: str = "floating",
+) -> float:
+    """Resolve default clock frequency in MHz from hw_info for floating or integer."""
+    if datatype_type == "integer":
+        val = optional_positive_float(hw_info, "default_integer_clock_MHz")
+        return val if val is not None else DEFAULT_INTEGER_CLOCK_MHZ
+    val = optional_positive_float(hw_info, "default_floating_clock_MHz")
+    return val if val is not None else DEFAULT_FLOATING_CLOCK_MHZ
+
+
 def validate_ddr_fields(hw_info: dict[str, Any], hw_info_path: Path) -> None:
     """Validate DDR latency and bandwidth fields matching GEMM_SA runner.py."""
     required = (
         "ddr_latency",
-        "ddr_A_port_bw_GBs",
-        "ddr_B_port_bw_GBs",
-        "ddr_C_port_bw_GBs",
+        "steady_state_port_A_bw_GBs",
+        "steady_state_port_B_bw_GBs",
+        "steady_state_port_C_bw_GBs",
         "ddr_bw_GBs",
     )
     validate_hw_info(hw_info, hw_info_path, required)
@@ -162,11 +191,23 @@ def validate_ddr_fields(hw_info: dict[str, Any], hw_info_path: Path) -> None:
             f"DDR latency must be nonnegative and bandwidth finite/positive in '{hw_info_path}'"
         )
     for axis in "ABC":
-        val = float(hw_info[f"ddr_{axis}_port_bw_GBs"])
+        key = f"steady_state_port_{axis}_bw_GBs"
+        val = float(hw_info[key])
         if not math.isfinite(val) or val <= 0:
             raise ValueError(
-                f"ddr_{axis}_port_bw_GBs must be finite and positive in '{hw_info_path}'"
+                f"{key} must be finite and positive in '{hw_info_path}'"
             )
+    for key in (
+        "steady_state_2r_bw_GBs",
+        "steady_state_1r1w_bw_GBs",
+        "steady_state_2r1w_bw_GBs",
+        "default_floating_clock_MHz",
+        "default_integer_clock_MHz",
+    ):
+        try:
+            optional_positive_float(hw_info, key)
+        except ValueError as exc:
+            raise ValueError(f"{exc} in '{hw_info_path}'") from exc
 
 
 def resolve_platform_xsa(hw_info: dict[str, Any], hw_info_path: Path) -> str:

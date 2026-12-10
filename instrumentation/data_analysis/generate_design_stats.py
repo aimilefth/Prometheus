@@ -27,7 +27,9 @@ from dse.hw_info import (
 # Global metric / device parameters
 # ---------------------------------------------------------------------------
 
-FREQ_MHZ = 250.0
+DEFAULT_FLOATING_FREQ_MHZ = 250.0
+DEFAULT_INTEGER_FREQ_MHZ = 350.0
+FREQ_MHZ = DEFAULT_FLOATING_FREQ_MHZ
 
 BRAM_KBIT = 18.0
 URAM_KBIT = 288.0
@@ -91,19 +93,32 @@ def load_device_parameters(device: str, hw_info_file: Path | None = None) -> dic
     uram_count = float(hw_info["URAM"])
     dsp_count = float(hw_info["DSP"])
     memory_bandwidth_gbps = float(hw_info["ddr_bw_GBs"])
+    default_floating_clock_mhz = float(
+        hw_info.get("default_floating_clock_MHz", DEFAULT_FLOATING_FREQ_MHZ)
+    )
+    default_integer_clock_mhz = float(
+        hw_info.get("default_integer_clock_MHz", DEFAULT_INTEGER_FREQ_MHZ)
+    )
 
     sram_capacity_mbit = (
         bram_count * BRAM_KBIT
         + uram_count * URAM_KBIT
     ) / KBIT_PER_MBIT
 
-    pl_peak_gflops = dsp_count * FREQ_MHZ * 2.0 / 1000.0
+    pl_peak_gflops_floating = dsp_count * default_floating_clock_mhz * 2.0 / 1000.0
+    pl_peak_gflops_integer = dsp_count * default_integer_clock_mhz * 2.0 / 1000.0
 
     return {
         "device": resolved_device,
         "hw_info_path": hw_info_path,
+        "dsp_count": dsp_count,
         "memory_bandwidth_gbps": memory_bandwidth_gbps,
-        "pl_peak_gflops": pl_peak_gflops,
+        "default_floating_clock_mhz": default_floating_clock_mhz,
+        "default_integer_clock_mhz": default_integer_clock_mhz,
+        "pl_peak_gflops": pl_peak_gflops_floating,
+        "pl_peak_gflops_floating": pl_peak_gflops_floating,
+        "pl_peak_gflops_integer": pl_peak_gflops_integer,
+        "reference_clock_mhz": default_floating_clock_mhz,
         "sram_capacity_mbit": sram_capacity_mbit,
     }
 

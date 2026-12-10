@@ -13,8 +13,257 @@
   "LUT": 899840,
   "URAM": 463,
   "ddr_latency": 64,
-  "ddr_A_port_bw_GBs": 12.8,
-  "ddr_B_port_bw_GBs": 12.8,
-  "ddr_C_port_bw_GBs": 12.8,
-  "ddr_bw_GBs": 25.6
+  "ddr_bw_GBs": 25.6,
+  "steady_state_port_A_bw_GBs": 14.242,
+  "steady_state_port_B_bw_GBs": 14.242,
+  "steady_state_port_C_bw_GBs": 14.689,
+  "steady_state_2r_bw_GBs": 22.559,
+  "steady_state_1r1w_bw_GBs": 19.189,
+  "steady_state_2r1w_bw_GBs": 20.48,
+  "MiB_aware": {
+    "source_profile": "ddr_bw_aggreggate_kernel/results/vck190/w512_250mhz/ddr_bw_profile_w512_250mhz.json",
+    "clock_MHz": 250.0,
+    "word_bits": 512,
+    "default_mode": "2r1w",
+    "2r1w": [
+      {
+        "mb_per_port": 0.015625,
+        "total_bytes": 49152,
+        "cu_avg_ms": 0.008556,
+        "device_avg_agg_bw_GBs": 5.744,
+        "gmem0_read_GBs": 6.971,
+        "gmem1_read_GBs": 7.048,
+        "gmem2_write_GBs": 10.242
+      },
+      {
+        "mb_per_port": 0.0625,
+        "total_bytes": 196608,
+        "cu_avg_ms": 0.015001,
+        "device_avg_agg_bw_GBs": 13.106,
+        "gmem0_read_GBs": 7.085,
+        "gmem1_read_GBs": 7.173,
+        "gmem2_write_GBs": 10.192
+      },
+      {
+        "mb_per_port": 0.25,
+        "total_bytes": 786432,
+        "cu_avg_ms": 0.050417,
+        "device_avg_agg_bw_GBs": 15.599,
+        "gmem0_read_GBs": 5.864,
+        "gmem1_read_GBs": 5.873,
+        "gmem2_write_GBs": 8.974
+      },
+      {
+        "mb_per_port": 0.5,
+        "total_bytes": 1572864,
+        "cu_avg_ms": 0.094652,
+        "device_avg_agg_bw_GBs": 16.617,
+        "gmem0_read_GBs": 5.897,
+        "gmem1_read_GBs": 5.902,
+        "gmem2_write_GBs": 9.003
+      },
+      {
+        "mb_per_port": 1.0,
+        "total_bytes": 3145728,
+        "cu_avg_ms": 0.183257,
+        "device_avg_agg_bw_GBs": 17.166,
+        "gmem0_read_GBs": 5.907,
+        "gmem1_read_GBs": 5.911,
+        "gmem2_write_GBs": 9.034
+      },
+      {
+        "mb_per_port": 2.0,
+        "total_bytes": 6291456,
+        "cu_avg_ms": 0.359851,
+        "device_avg_agg_bw_GBs": 17.484,
+        "gmem0_read_GBs": 5.926,
+        "gmem1_read_GBs": 5.928,
+        "gmem2_write_GBs": 9.033
+      },
+      {
+        "mb_per_port": 4.0,
+        "total_bytes": 12582912,
+        "cu_avg_ms": 0.700404,
+        "device_avg_agg_bw_GBs": 17.965,
+        "gmem0_read_GBs": 6.039,
+        "gmem1_read_GBs": 6.043,
+        "gmem2_write_GBs": 9.083
+      },
+      {
+        "mb_per_port": 8.0,
+        "total_bytes": 25165824,
+        "cu_avg_ms": 1.32428,
+        "device_avg_agg_bw_GBs": 19.003,
+        "gmem0_read_GBs": 6.363,
+        "gmem1_read_GBs": 6.375,
+        "gmem2_write_GBs": 9.163
+      },
+      {
+        "mb_per_port": 16.0,
+        "total_bytes": 50331648,
+        "cu_avg_ms": 2.50225,
+        "device_avg_agg_bw_GBs": 20.115,
+        "gmem0_read_GBs": 6.721,
+        "gmem1_read_GBs": 6.734,
+        "gmem2_write_GBs": 9.425
+      },
+      {
+        "mb_per_port": 32.0,
+        "total_bytes": 100663296,
+        "cu_avg_ms": 4.91351,
+        "device_avg_agg_bw_GBs": 20.487,
+        "gmem0_read_GBs": 6.838,
+        "gmem1_read_GBs": 6.849,
+        "gmem2_write_GBs": 9.832
+      },
+      {
+        "mb_per_port": 64.0,
+        "total_bytes": 201326592,
+        "cu_avg_ms": 9.80745,
+        "device_avg_agg_bw_GBs": 20.528,
+        "gmem0_read_GBs": 6.847,
+        "gmem1_read_GBs": 6.858,
+        "gmem2_write_GBs": 9.706
+      },
+      {
+        "mb_per_port": 128.0,
+        "total_bytes": 402653184,
+        "cu_avg_ms": 19.5335,
+        "device_avg_agg_bw_GBs": 20.613,
+        "gmem0_read_GBs": 6.873,
+        "gmem1_read_GBs": 6.883,
+        "gmem2_write_GBs": 9.745
+      },
+      {
+        "mb_per_port": 256.0,
+        "total_bytes": 805306368,
+        "cu_avg_ms": 39.322,
+        "device_avg_agg_bw_GBs": 20.48,
+        "gmem0_read_GBs": 6.828,
+        "gmem1_read_GBs": 6.837,
+        "gmem2_write_GBs": 9.764
+      }
+    ],
+    "1r1w": [
+      {
+        "mb_per_port": 0.015625,
+        "total_bytes": 32768,
+        "cu_avg_ms": 0.008606,
+        "device_avg_agg_bw_GBs": 3.807,
+        "gmem0_read_GBs": 8.954,
+        "gmem1_read_GBs": 0.0,
+        "gmem2_write_GBs": 12.536
+      },
+      {
+        "mb_per_port": 0.0625,
+        "total_bytes": 131072,
+        "cu_avg_ms": 0.012853,
+        "device_avg_agg_bw_GBs": 10.198,
+        "gmem0_read_GBs": 9.192,
+        "gmem1_read_GBs": 0.0,
+        "gmem2_write_GBs": 13.481
+      },
+      {
+        "mb_per_port": 0.25,
+        "total_bytes": 524288,
+        "cu_avg_ms": 0.033,
+        "device_avg_agg_bw_GBs": 15.887,
+        "gmem0_read_GBs": 9.594,
+        "gmem1_read_GBs": 0.0,
+        "gmem2_write_GBs": 14.133
+      },
+      {
+        "mb_per_port": 0.5,
+        "total_bytes": 1048576,
+        "cu_avg_ms": 0.06039,
+        "device_avg_agg_bw_GBs": 17.363,
+        "gmem0_read_GBs": 9.596,
+        "gmem1_read_GBs": 0.0,
+        "gmem2_write_GBs": 14.127
+      },
+      {
+        "mb_per_port": 1.0,
+        "total_bytes": 2097152,
+        "cu_avg_ms": 0.115172,
+        "device_avg_agg_bw_GBs": 18.209,
+        "gmem0_read_GBs": 9.583,
+        "gmem1_read_GBs": 0.0,
+        "gmem2_write_GBs": 14.126
+      },
+      {
+        "mb_per_port": 2.0,
+        "total_bytes": 4194304,
+        "cu_avg_ms": 0.224532,
+        "device_avg_agg_bw_GBs": 18.68,
+        "gmem0_read_GBs": 9.584,
+        "gmem1_read_GBs": 0.0,
+        "gmem2_write_GBs": 14.136
+      },
+      {
+        "mb_per_port": 4.0,
+        "total_bytes": 8388608,
+        "cu_avg_ms": 0.443443,
+        "device_avg_agg_bw_GBs": 18.917,
+        "gmem0_read_GBs": 9.585,
+        "gmem1_read_GBs": 0.0,
+        "gmem2_write_GBs": 14.138
+      },
+      {
+        "mb_per_port": 8.0,
+        "total_bytes": 16777216,
+        "cu_avg_ms": 0.880298,
+        "device_avg_agg_bw_GBs": 19.059,
+        "gmem0_read_GBs": 9.593,
+        "gmem1_read_GBs": 0.0,
+        "gmem2_write_GBs": 14.155
+      },
+      {
+        "mb_per_port": 16.0,
+        "total_bytes": 33554432,
+        "cu_avg_ms": 1.75467,
+        "device_avg_agg_bw_GBs": 19.123,
+        "gmem0_read_GBs": 9.594,
+        "gmem1_read_GBs": 0.0,
+        "gmem2_write_GBs": 14.155
+      },
+      {
+        "mb_per_port": 32.0,
+        "total_bytes": 67108864,
+        "cu_avg_ms": 3.50353,
+        "device_avg_agg_bw_GBs": 19.155,
+        "gmem0_read_GBs": 9.594,
+        "gmem1_read_GBs": 0.0,
+        "gmem2_write_GBs": 14.158
+      },
+      {
+        "mb_per_port": 64.0,
+        "total_bytes": 134217728,
+        "cu_avg_ms": 6.99901,
+        "device_avg_agg_bw_GBs": 19.177,
+        "gmem0_read_GBs": 9.597,
+        "gmem1_read_GBs": 0.0,
+        "gmem2_write_GBs": 14.161
+      },
+      {
+        "mb_per_port": 128.0,
+        "total_bytes": 268435456,
+        "cu_avg_ms": 13.9925,
+        "device_avg_agg_bw_GBs": 19.184,
+        "gmem0_read_GBs": 9.596,
+        "gmem1_read_GBs": 0.0,
+        "gmem2_write_GBs": 14.16
+      },
+      {
+        "mb_per_port": 256.0,
+        "total_bytes": 536870912,
+        "cu_avg_ms": 27.9782,
+        "device_avg_agg_bw_GBs": 19.189,
+        "gmem0_read_GBs": 9.597,
+        "gmem1_read_GBs": 0.0,
+        "gmem2_write_GBs": 14.161
+      }
+    ]
+  },
+  "default_floating_clock_MHz": 250.0,
+  "default_integer_clock_MHz": 350.0
 }

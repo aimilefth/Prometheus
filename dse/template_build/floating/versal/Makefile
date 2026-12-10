@@ -6,7 +6,7 @@
 SHELL := /bin/bash
 
 ############################## Help Section ##############################
-.PHONY: help all_full all_strategies_full all_strategies all_relink all_retiming all_retiming_full clean cleanall test run build host xclbin emconfig hls all
+.PHONY: help all_full all_strategies_full all_strategies all_relink all_retiming all_retiming_full all_no_hls clean cleanall test run build host xclbin emconfig hls all sd_card gen_run_app check-vitis check-devices check-xrt
 
 help::
 	@echo "Makefile Usage:"
@@ -152,8 +152,10 @@ endif
 ROOTFS  := $(EDGE_COMMON_SW)/rootfs.ext4
 IMAGE   := $(EDGE_COMMON_SW)/Image
 
-# IMPORTANT: force cross compiler (do NOT use ?=)
+# Use cross compiler from sourced PetaLinux SDK environment if present; else Vitis aarch64 g++.
+ifeq ($(findstring aarch64,$(CXX)),)
 CXX := $(XILINX_VITIS)/gnu/aarch64/lin/aarch64-linux/bin/aarch64-linux-gnu-g++
+endif
 
 # Match the old working host compile behavior
 CXXFLAGS += -std=c++17 -Wno-int-to-pointer-cast --sysroot=$(SYSROOT)
@@ -204,7 +206,7 @@ all_strategies all_strategies_full:
 		esac; \
 		python3 tools/all_retiming.py prepare-fixed "$$strategy" "$$config" "$(KERNEL_NAME).ap_clk"; \
 		status=0; \
-		$(MAKE) LINK_FALLBACK=0 TRACK_LINK_FAILURE=1 LINK_CFG="$$config" all_relink || status=$$?; \
+		$(MAKE) TRACK_LINK_FAILURE=1 LINK_CFG="$$config" all_relink || status=$$?; \
 		python3 tools/all_retiming.py record "$$status" "$(TEMP_DIR)/reports" "$(LINK_OUTPUT)" --latest; \
 		if [ "$$status" -eq 0 ] || [ "$$strategy" = timing ] || [ ! -f "$(TEMP_DIR)/link/.failed" ]; then break; fi; \
 		echo "INFO: Congestion link failed. Retrying with the timing config."; \
@@ -227,7 +229,7 @@ all_retiming all_retiming_full:
 			*) echo "ERROR: Invalid retiming decision: $$strategy" >&2; exit 2 ;; \
 		esac; \
 		status=0; \
-		$(MAKE) LINK_FALLBACK=0 LINK_CFG="$$config" all_relink || status=$$?; \
+		$(MAKE) LINK_CFG="$$config" all_relink || status=$$?; \
 		python3 tools/all_retiming.py record "$$status" "$(TEMP_DIR)/reports" "$(LINK_OUTPUT)"; \
 		if [ "$$status" -eq 0 ]; then result=0; break; fi; \
 		$(MAKE) reuse_report; \
@@ -287,22 +289,16 @@ $(LINK_OUTPUT): $(KERNEL_XO) $(LINK_CFG) | $(BUILD_DIR)
 		if [ "$(TRACK_LINK_FAILURE)" = "1" ]; then \
 			mkdir -p "$(TEMP_DIR)/link" && touch "$(TEMP_DIR)/link/.failed"; \
 		fi; \
-		if [ "$(LINK_FALLBACK)" != "1" ]; then exit $$status; fi; \
-		echo "INFO: Congestion link failed; retrying with $(LINK_CFG_TIMING) using the same .ipcache"; \
-		rm -rf "$(TEMP_DIR)/link"; \
-		$(VPP) $(VPP_FLAGS) -l --config "$(LINK_CFG_TIMING)" --temp_dir $(TEMP_DIR) $(VPP_LDFLAGS) -o $@ $< || { rm -f "$@"; exit 1; }; \
+		exit $$status; \
 	}
 
-# Keep a stable “final” xclbin name in BUILD_DIR
-# For x86: optionally run v++ -p to create a packaged xclbin (still useful for emu)
-# For aarch64: we still create FINAL_XCLBIN, but packaging happens in sd_card
+# Keep a stable “final” xclbin name in BUILD_DIR without creating package.$(TARGET).
+# Full SD-card packaging only happens when running `make sd_card` explicitly.
 $(FINAL_XCLBIN): $(LINK_OUTPUT) | $(BUILD_DIR)
-ifeq ($(HOST_ARCH), x86)
-	$(VPP) -p $< -t $(TARGET) --platform $(DEVICE) --package.out_dir $(PACKAGE_OUT) -o $@
+ifneq ($(wildcard $(DFX_RP_XSA)),)
+	$(VPP) -p $< -t $(TARGET) --platform $(DEVICE) --package.out_dir $(TEMP_DIR)/package -o $@
 else
-	# For embedded, keep a plain xclbin in BUILD_DIR for convenience
-	# (the real SD-card package is produced by the sd_card target below)
-	$(VPP) -p $< -t $(TARGET) --platform $(DEVICE) --package.out_dir $(PACKAGE_OUT) -o $@
+	cp -f $< $@
 endif
 
 
@@ -363,7 +359,7 @@ ifneq ($(wildcard data),)
 SD_DIRS += --package.sd_dir data
 endif
 
-sd_card: $(BINARY_CONTAINERS) | $(EXECUTABLE) gen_run_app
+sd_card: $(LINK_OUTPUT) | $(EXECUTABLE) gen_run_app
 ifneq ($(HOST_ARCH), x86)
 	$(VPP) -p $(LINK_OUTPUT) -t $(TARGET) --platform $(DEVICE) \
 		--package.out_dir $(PACKAGE_OUT) \
@@ -401,7 +397,7 @@ endif
 clean:
 	-$(RMDIR) $(EXECUTABLE) $(HOST_OBJS)
 	-$(RMDIR) profile_* TempConfig system_estimate.xtxt *.rpt *.csv
-	-$(RMDIR) *v++* .Xil emconfig.json dltmp* xmltmp* *.log *.jou *.wcfg *.wdb
+	-$(RMDIR) *v++* .Xil emconfig.json dltmp* xmltmp* *.log *.jou *.wcfg *.wdb .run
 	-$(RMDIR) $(TEMP_DIR) $(BUILD_DIR)
 
 cleanall: clean

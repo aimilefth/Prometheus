@@ -46,6 +46,7 @@ try:
         patch_run_settings_device,
         patch_system_cfg_memory,
         resolve_architecture,
+        resolve_default_clock_mhz,
         resolve_device_name,
         resolve_hw_info_path,
         system_configs,
@@ -74,6 +75,7 @@ except ImportError:
         patch_run_settings_device,
         patch_system_cfg_memory,
         resolve_architecture,
+        resolve_default_clock_mhz,
         resolve_device_name,
         resolve_hw_info_path,
         system_configs,
@@ -606,14 +608,24 @@ def create_build(
     )
 
     if hw_info is not None:
+        effective_clock_mhz = (
+            clock_mhz
+            if clock_mhz is not None
+            else resolve_default_clock_mhz(hw_info, datatype_type)
+        )
+        effective_hls_clock_mhz = (
+            hls_clock_mhz
+            if hls_clock_mhz is not None
+            else resolve_default_clock_mhz(hw_info, datatype_type)
+        )
         try:
             patch_build_hw_config(
                 build_dir,
                 hw_info=hw_info,
                 architecture=architecture,
                 device=device,
-                clock_mhz=clock_mhz,
-                hls_clock_mhz=hls_clock_mhz,
+                clock_mhz=effective_clock_mhz,
+                hls_clock_mhz=effective_hls_clock_mhz,
             )
         except (FileNotFoundError, ValueError) as exc:
             raise DseError(str(exc)) from exc

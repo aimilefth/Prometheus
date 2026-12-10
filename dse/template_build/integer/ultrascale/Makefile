@@ -1,11 +1,11 @@
 #
-# Project: Prometheus GEMM (integer, UltraScale)
+# Project: Prometheus GEMM (integer, UltraScale+)
 #
 
 SHELL := /bin/bash
 
 ############################## Help Section ##############################
-.PHONY: help all_full all_relink all_retiming all_retiming_full clean cleanall test run build host xclbin emconfig hls all
+.PHONY: help all_full all_relink all_retiming all_retiming_full all_no_hls clean cleanall test run build host xclbin emconfig hls all sd_card gen_run_app check-vitis check-devices check-xrt
 
 help::
 	@echo "Makefile Usage:"
@@ -35,7 +35,7 @@ help::
 
 ############################## Project Variables ##############################
 TARGET     ?= hw
-HOST_ARCH  ?= x86
+HOST_ARCH  ?= aarch64
 
 # Default platform (as requested)
 PLATFORM_REPO_PATHS ?= /opt/Xilinx/Vitis/2023.2/base_platforms
@@ -143,33 +143,32 @@ ifndef XILINX_VITIS
 	$(error XILINX_VITIS variable is not set. Please set it and rerun.)
 endif
 ifndef EDGE_COMMON_SW
-	$(error EDGE_COMMON_SW variable is not set (e.g. /opt/petalinux_files/xilinx-versal-common-v2023.2).)
+	$(error EDGE_COMMON_SW variable is not set (e.g. /opt/petalinux_files/xilinx-zynqmp-common-v2025.2).)
 endif
 ifndef SYSROOT
 	$(error SYSROOT is not set. Expected: /opt/petalinux/2023.2/sysroots/cortexa72-cortexa53-xilinx-linux)
 endif
 
-# rootfs/image still come from versal-common
+# rootfs/image come from the common embedded SW image
 ROOTFS  := $(EDGE_COMMON_SW)/rootfs.ext4
 IMAGE   := $(EDGE_COMMON_SW)/Image
 
-# IMPORTANT: force cross compiler (do NOT use ?=)
+# Use cross compiler from sourced PetaLinux SDK environment if present; else Vitis aarch64 g++.
+ifeq ($(findstring aarch64,$(CXX)),)
 CXX := $(XILINX_VITIS)/gnu/aarch64/lin/aarch64-linux/bin/aarch64-linux-gnu-g++
+endif
 
-# Match the old working host compile behavior
+# Host compile flags for aarch64 sysroot
 CXXFLAGS += -std=c++17 -Wno-int-to-pointer-cast --sysroot=$(SYSROOT)
 
 # Make sure xrt/xrt_device.h can be found
 INC_FLAGS += -I$(SYSROOT)/usr/include \
-            -I$(SYSROOT)/usr/include/xrt \
-            -I$(XILINX_VITIS)/aietools/include \
-            -I$(XILINX_VITIS)/include
+             -I$(SYSROOT)/usr/include/xrt \
+             -I$(XILINX_VITIS)/include
 
-# Match the old working link line (important if your host uses ADF/XRT APIs)
-LDFLAGS += -ladf_api_xrt -lgcc -lc -lxrt_coreutil -lxilinxopencl \
-           -lpthread -lrt -ldl -lcrypt -lstdc++ \
-           -L$(SYSROOT)/usr/lib --sysroot=$(SYSROOT) \
-           -L$(XILINX_VITIS)/aietools/lib/aarch64.o
+# Native XRT link flags for ZynqMP (no AIE/ADF needed on UltraScale+)
+LDFLAGS += -L$(SYSROOT)/usr/lib --sysroot=$(SYSROOT) \
+           -lxrt_coreutil -pthread -lrt -ldl
 
 endif
 
@@ -266,16 +265,13 @@ $(LINK_OUTPUT): $(KERNEL_XO) $(LINK_CFG) | $(BUILD_DIR)
 		exit $$status; \
 	}
 
-# Keep a stable “final” xclbin name in BUILD_DIR
-# For x86: optionally run v++ -p to create a packaged xclbin (still useful for emu)
-# For aarch64: we still create FINAL_XCLBIN, but packaging happens in sd_card
+# Keep a stable “final” xclbin name in BUILD_DIR without creating package.$(TARGET).
+# Full SD-card packaging only happens when running `make sd_card` explicitly.
 $(FINAL_XCLBIN): $(LINK_OUTPUT) | $(BUILD_DIR)
-ifeq ($(HOST_ARCH), x86)
-	$(VPP) -p $< -t $(TARGET) --platform $(DEVICE) --package.out_dir $(PACKAGE_OUT) -o $@
+ifneq ($(wildcard $(DFX_RP_XSA)),)
+	$(VPP) -p $< -t $(TARGET) --platform $(DEVICE) --package.out_dir $(TEMP_DIR)/package -o $@
 else
-	# For embedded, keep a plain xclbin in BUILD_DIR for convenience
-	# (the real SD-card package is produced by the sd_card target below)
-	$(VPP) -p $< -t $(TARGET) --platform $(DEVICE) --package.out_dir $(PACKAGE_OUT) -o $@
+	cp -f $< $@
 endif
 
 
@@ -336,7 +332,7 @@ ifneq ($(wildcard data),)
 SD_DIRS += --package.sd_dir data
 endif
 
-sd_card: $(BINARY_CONTAINERS) | $(EXECUTABLE) gen_run_app
+sd_card: $(LINK_OUTPUT) | $(EXECUTABLE) gen_run_app
 ifneq ($(HOST_ARCH), x86)
 	$(VPP) -p $(LINK_OUTPUT) -t $(TARGET) --platform $(DEVICE) \
 		--package.out_dir $(PACKAGE_OUT) \
