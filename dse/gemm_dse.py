@@ -175,9 +175,12 @@ DSP = 1312
 BRAM: int | None = None
 FF: int | None = None
 LUT: int | None = None
-ON_CHIP_MEM_SIZE_RAW: int | None = 1228800
- # Number of Elements (Words, 32b) that can be stored. Both BRAM and URAM
-ON_CHIP_MEM_SIZE_PERCENTAGE: float = 0.8
+ON_CHIP_MEM_SIZE_RAW: int | None = 614400
+# Number of 32-bit elements (words) that fit in on-chip memory:
+#   "bram"      -> 512 * BRAM18K
+#   "bram_uram" -> 512 * BRAM18K + 8192 * URAM
+ON_CHIP_MEM_SOURCE: str = "bram"
+ON_CHIP_MEM_SIZE_PERCENTAGE: float = 0.9
 
 # Safely yields None if ON_CHIP_MEM_SIZE_RAW is None
 ON_CHIP_MEM_SIZE: int | None = (
@@ -198,6 +201,8 @@ class DseError(RuntimeError):
 
 def load_hw_context(
     hw_info_arg: str | Path | None,
+    *,
+    mem_source: str = ON_CHIP_MEM_SOURCE,
 ) -> tuple[Path, dict[str, object], str, str, int, int]:
     """Load and validate a GEMM_SA-format hw_info.json file for Prometheus DSE."""
     hw_info_path = resolve_hw_info_path(hw_info_json=hw_info_arg)
@@ -218,6 +223,19 @@ def load_hw_context(
     if bram_max is None:
         raise DseError(f"Missing 'BRAM18K' key in {hw_info_path}")
 
+    if mem_source == "bram":
+        on_chip_mem_raw = 512 * int(bram_max)
+    elif mem_source == "bram_uram":
+        uram_max = hw_info.get("URAM")
+        if uram_max is None:
+            raise DseError(f"Missing 'URAM' key in {hw_info_path}")
+        on_chip_mem_raw = 512 * int(bram_max) + 8192 * int(uram_max)
+    else:
+        raise DseError(
+            f"Unsupported on-chip memory source {mem_source!r}; "
+            "expected 'bram' or 'bram_uram'"
+        )
+
     memory_targets = hw_info.get("MEMORY_TARGETS")
     if not isinstance(memory_targets, dict) or not memory_targets:
         raise DseError(f"'MEMORY_TARGETS' must be a non-empty object in {hw_info_path}")
@@ -228,8 +246,19 @@ def load_hw_context(
         architecture,
         device_name,
         int(hw_info["DSP"]),
-        1024 * int(bram_max),
+        on_chip_mem_raw,
     )
+
+
+def format_mem_dir_suffix(
+    on_chip_mem_size: int | None,
+    on_chip_mem_size_percentage: float,
+) -> str:
+    """Format a filesystem-safe suffix encoding on-chip memory size and percentage."""
+    if on_chip_mem_size is None:
+        return ""
+    pct_str = f"{on_chip_mem_size_percentage * 100.0:g}".replace(".", "p")
+    return f"_mem{on_chip_mem_size}_pct{pct_str}"
 
 
 def point_name(point: tuple[int, int, int]) -> str:
@@ -243,14 +272,20 @@ def point_dir_name(
     *,
     from_float: bool = False,
     compute_ii1: bool = False,
+    on_chip_mem_size: int | None = None,
+    on_chip_mem_size_percentage: float = ON_CHIP_MEM_SIZE_PERCENTAGE,
 ) -> str:
     base = point_name(point)
+    mem_suffix = format_mem_dir_suffix(on_chip_mem_size, on_chip_mem_size_percentage)
     ii1_suffix = "_ii1" if compute_ii1 else ""
     if precision_request is None:
-        return f"{base}{ii1_suffix}"
+        return f"{base}{mem_suffix}{ii1_suffix}"
     spec = precision_request.resolve(gemm_k=point[2])
     from_float_suffix = "_from_float" if from_float else ""
-    return f"{base}_a{spec.a_bits}_b{spec.b_bits}_c{spec.c_bits}{from_float_suffix}{ii1_suffix}"
+    return (
+        f"{base}_a{spec.a_bits}_b{spec.b_bits}_c{spec.c_bits}"
+        f"{mem_suffix}{from_float_suffix}{ii1_suffix}"
+    )
 
 
 def make_input_kernel(point: tuple[int, int, int]) -> str:
@@ -285,9 +320,16 @@ def run_prometheus(
     *,
     prometheus_root: Path = PROMETHEUS_OUTPUT_DIR,
     precision_request: PrecisionRequest | None = None,
+    on_chip_mem_size: int | None = None,
+    on_chip_mem_size_percentage: float = ON_CHIP_MEM_SIZE_PERCENTAGE,
 ) -> Path:
     base_name = point_name(point)
-    dir_name = point_dir_name(point, precision_request)
+    dir_name = point_dir_name(
+        point,
+        precision_request,
+        on_chip_mem_size=on_chip_mem_size,
+        on_chip_mem_size_percentage=on_chip_mem_size_percentage,
+    )
     input_file = INPUT_DIR / f"{base_name}.c"
     output_dir = prometheus_root / dir_name
 
@@ -571,12 +613,16 @@ def create_build(
     device: str = "vck190",
     clock_mhz: float | None = None,
     hls_clock_mhz: float | None = None,
+    on_chip_mem_size: int | None = None,
+    on_chip_mem_size_percentage: float = ON_CHIP_MEM_SIZE_PERCENTAGE,
 ) -> tuple[Path, str]:
     dir_name = point_dir_name(
         point,
         precision_request,
         from_float=from_float,
         compute_ii1=compute_ii1,
+        on_chip_mem_size=on_chip_mem_size,
+        on_chip_mem_size_percentage=on_chip_mem_size_percentage,
     )
     build_dir = output_root / dir_name
     datatype_type = "integer" if precision_request is not None else "floating"
@@ -656,6 +702,9 @@ def create_build(
         "precision": resolved_label,
         "SLR": SLR,
         "DSP_budget": DSP,
+        "ON_CHIP_MEM_SOURCE": ON_CHIP_MEM_SOURCE,
+        "ON_CHIP_MEM_SIZE_RAW": ON_CHIP_MEM_SIZE_RAW,
+        "ON_CHIP_MEM_SIZE_PERCENTAGE": ON_CHIP_MEM_SIZE_PERCENTAGE,
         "ON_CHIP_MEM_SIZE": ON_CHIP_MEM_SIZE,
         "template_build": str(template_dir.resolve()),
     }
@@ -684,6 +733,7 @@ def create_build(
 
 
 def main() -> int:
+    global DSP, ON_CHIP_MEM_SOURCE, ON_CHIP_MEM_SIZE_PERCENTAGE, ON_CHIP_MEM_SIZE_RAW, ON_CHIP_MEM_SIZE
     parser = argparse.ArgumentParser(
         description="Generate the GEMM points configured in GEMM_TRIPLETS."
     )
@@ -763,6 +813,29 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--on-chip-mem-size-percentage",
+        "--mem-percentage",
+        dest="on_chip_mem_size_percentage",
+        type=float,
+        default=ON_CHIP_MEM_SIZE_PERCENTAGE,
+        help=(
+            "Fraction of raw on-chip memory capacity to budget for Prometheus "
+            f"(default: {ON_CHIP_MEM_SIZE_PERCENTAGE:g})."
+        ),
+    )
+    parser.add_argument(
+        "--on-chip-mem-source",
+        "--mem-source",
+        dest="on_chip_mem_source",
+        choices=("bram", "bram_uram"),
+        default=ON_CHIP_MEM_SOURCE,
+        help=(
+            "How to compute raw ON_CHIP_MEM_SIZE (in 32-bit words) from hw_info.json: "
+            "'bram' = 512 * BRAM18K (default), "
+            "'bram_uram' = 512 * BRAM18K + 8192 * URAM."
+        ),
+    )
+    parser.add_argument(
         "--clock",
         type=float,
         default=None,
@@ -780,8 +853,7 @@ def main() -> int:
         default=None,
         help=(
             "Output root directory for generated builds "
-            "(default: dse/builds/<architecture>/<device> for float32, "
-            "dse/builds_<precision>/<architecture>/<device> for integer)."
+            "(default: dse/builds[_<precision>[_from_float][_ii1]]/<architecture>/<device>)."
         ),
     )
     parser.add_argument(
@@ -801,12 +873,15 @@ def main() -> int:
         if len(point) != 3 or min(point) <= 0:
             parser.error(f"Invalid GEMM triplet: {point!r}")
 
+    if args.on_chip_mem_size_percentage <= 0:
+        parser.error("--on-chip-mem-size-percentage must be positive")
     if args.clock is not None and args.clock <= 0:
         parser.error("--clock must be positive")
     if args.hls_clock is not None and args.hls_clock <= 0:
         parser.error("--hls-clock must be positive")
 
-    global DSP, ON_CHIP_MEM_SIZE_RAW, ON_CHIP_MEM_SIZE
+    ON_CHIP_MEM_SOURCE = args.on_chip_mem_source
+    ON_CHIP_MEM_SIZE_PERCENTAGE = args.on_chip_mem_size_percentage
     try:
         (
             hw_info_path,
@@ -815,14 +890,16 @@ def main() -> int:
             device_name,
             DSP,
             ON_CHIP_MEM_SIZE_RAW,
-        ) = load_hw_context(args.hw_info_json)
+        ) = load_hw_context(args.hw_info_json, mem_source=ON_CHIP_MEM_SOURCE)
     except DseError as exc:
         parser.error(str(exc))
 
     ON_CHIP_MEM_SIZE = int(ON_CHIP_MEM_SIZE_RAW * ON_CHIP_MEM_SIZE_PERCENTAGE)
     print(
         f"[gemm-dse] device={device_name} architecture={architecture} ({hw_info_path}): "
-        f"DSP={DSP}, ON_CHIP_MEM_SIZE_RAW={ON_CHIP_MEM_SIZE_RAW}, "
+        f"DSP={DSP}, mem_source={ON_CHIP_MEM_SOURCE}, "
+        f"ON_CHIP_MEM_SIZE_RAW={ON_CHIP_MEM_SIZE_RAW}, "
+        f"ON_CHIP_MEM_SIZE_PERCENTAGE={ON_CHIP_MEM_SIZE_PERCENTAGE:g}, "
         f"ON_CHIP_MEM_SIZE={ON_CHIP_MEM_SIZE}",
         flush=True,
     )
@@ -864,12 +941,19 @@ def main() -> int:
 
     for point in dict.fromkeys(GEMM_TRIPLETS):
         base_name = point_name(point)
-        prom_dir_name = point_dir_name(point, prometheus_precision)
+        prom_dir_name = point_dir_name(
+            point,
+            prometheus_precision,
+            on_chip_mem_size=ON_CHIP_MEM_SIZE,
+            on_chip_mem_size_percentage=ON_CHIP_MEM_SIZE_PERCENTAGE,
+        )
         dir_name = point_dir_name(
             point,
             precision_request,
             from_float=args.from_float,
             compute_ii1=args.compute_ii1,
+            on_chip_mem_size=ON_CHIP_MEM_SIZE,
+            on_chip_mem_size_percentage=ON_CHIP_MEM_SIZE_PERCENTAGE,
         )
         mode_parts: list[str] = []
         if args.from_float and precision_request is not None:
@@ -886,6 +970,8 @@ def main() -> int:
                 args.reuse_prometheus,
                 prometheus_root=prometheus_root,
                 precision_request=prometheus_precision,
+                on_chip_mem_size=ON_CHIP_MEM_SIZE,
+                on_chip_mem_size_percentage=ON_CHIP_MEM_SIZE_PERCENTAGE,
             )
             build, resolved_label = create_build(
                 point,
@@ -901,6 +987,8 @@ def main() -> int:
                 device=device_name,
                 clock_mhz=args.clock,
                 hls_clock_mhz=args.hls_clock,
+                on_chip_mem_size=ON_CHIP_MEM_SIZE,
+                on_chip_mem_size_percentage=ON_CHIP_MEM_SIZE_PERCENTAGE,
             )
         except (DseError, TransformError, ComputeII1Error, OSError, subprocess.CalledProcessError) as exc:
             message = f"{type(exc).__name__}: {exc}"
