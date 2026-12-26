@@ -14,7 +14,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 RUNS = Path("runs.csv")
 COLUMNS = ("strategy", "frequency_mhz", "status", "wns_ns", "exit_code", "reports_dir", "failure_stage")
-STRATEGIES = ("congestion", "timing")
+STRATEGIES = ("timing", "congestion")
 UNFINISHED = ("", "pending", "running", "interrupted")
 TIMING_REPORT = Path("link/post_impl/timing_setup_summary.rpt")
 CONFIG_SECTION = re.compile(rb"(?:\xef\xbb\xbf)?[ \t]*\[([^\]\r\n]+)\]")
@@ -221,8 +221,8 @@ def prepare_attempt(configs, pin):
             print(f"INFO: {RUNS} already records a successful build.", file=sys.stderr)
             print("succeeded")
             return
-        if not rows or all(item["strategy"] == "congestion" for item in rows):
-            strategy = "congestion" if not rows else "timing"
+        if not rows or all(item["strategy"] == "timing" for item in rows):
+            strategy = "timing" if not rows else "congestion"
             frequency_hz = config_clock(configs[strategy], pin)
         else:
             candidate = next_attempt(rows)
@@ -249,8 +249,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     prepare = commands.add_parser("prepare", help="choose and configure the next attempt from runs.csv")
-    prepare.add_argument("congestion_cfg", type=Path)
     prepare.add_argument("timing_cfg", type=Path)
+    prepare.add_argument("congestion_cfg", type=Path)
     prepare.add_argument("pin")
     prepare_fixed = commands.add_parser("prepare-fixed", help="record an attempt at the configured clock")
     prepare_fixed.add_argument("strategy", choices=STRATEGIES)
@@ -265,7 +265,7 @@ def main():
 
     try:
         if args.command == "prepare":
-            prepare_attempt({"congestion": args.congestion_cfg, "timing": args.timing_cfg}, args.pin)
+            prepare_attempt({"timing": args.timing_cfg, "congestion": args.congestion_cfg}, args.pin)
         elif args.command == "prepare-fixed":
             prepare_fixed_attempt(args.strategy, args.config, args.pin)
         else:

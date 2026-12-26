@@ -12,7 +12,7 @@ help::
 	@echo "Makefile Usage:"
 	@echo "  make all TARGET=<sw_emu/hw_emu/hw> HOST_ARCH=<aarch64/x86> [DEVICE=<platform.xpfm>] [EDGE_COMMON_SW=<versal common image path>]"
 	@echo ""
-	@echo "  make all_strategies: track congestion and timing attempts, then run report cleanup."
+	@echo "  make all_strategies: track timing and congestion attempts, then run report cleanup."
 	@echo "  make all_strategies_full: same tracked attempts, without final report cleanup."
 	@echo "  make all_retiming: start or resume link attempts from runs.csv."
 	@echo "  make all_retiming_full: same retiming attempts, without final report cleanup."
@@ -59,8 +59,8 @@ KERNEL_DIR  ?= src
 HOST_DIR    ?= benchmark_host
 
 KERNEL_CFG  ?= hls.cfg
-LINK_CFG    ?= system_congestion.cfg
-LINK_CFG_TIMING ?= system_timing.cfg
+LINK_CFG    ?= system_timing.cfg
+LINK_CFG_CONGESTION ?= system_congestion.cfg
 
 # Sources
 KERNEL_SRCS ?= $(KERNEL_DIR)/$(KERNEL_NAME).cpp
@@ -204,17 +204,17 @@ all_strategies all_strategies_full:
 	+@set -e; \
 	read -r flags _ <<< "$$MAKEFLAGS"; \
 	case "$$flags" in -*) ;; *q*) exit 1 ;; *[nt]*) exit 0 ;; esac; \
-	for strategy in congestion timing; do \
+	for strategy in timing congestion; do \
 		case "$$strategy" in \
-			congestion) config="$(LINK_CFG)" ;; \
-			timing) config="$(LINK_CFG_TIMING)" ;; \
+			timing) config="$(LINK_CFG)" ;; \
+			congestion) config="$(LINK_CFG_CONGESTION)" ;; \
 		esac; \
 		python3 tools/all_retiming.py prepare-fixed "$$strategy" "$$config" "$(KERNEL_NAME).ap_clk"; \
 		status=0; \
 		$(MAKE) TRACK_LINK_FAILURE=1 LINK_CFG="$$config" all_relink || status=$$?; \
 		python3 tools/all_retiming.py record "$$status" "$(TEMP_DIR)/reports" "$(LINK_OUTPUT)" --latest; \
-		if [ "$$status" -eq 0 ] || [ "$$strategy" = timing ] || [ ! -f "$(TEMP_DIR)/link/.failed" ]; then break; fi; \
-		echo "INFO: Congestion link failed. Retrying with the timing config."; \
+		if [ "$$status" -eq 0 ] || [ "$$strategy" = congestion ] || [ ! -f "$(TEMP_DIR)/link/.failed" ]; then break; fi; \
+		echo "INFO: Timing link failed. Retrying with the congestion config."; \
 		$(MAKE) reuse_report; \
 	done; \
 	if [ "$@" = all_strategies ]; then $(MAKE) report; fi; \
@@ -225,10 +225,10 @@ all_retiming all_retiming_full:
 	read -r flags _ <<< "$$MAKEFLAGS"; \
 	case "$$flags" in -*) ;; *q*) exit 1 ;; *[nt]*) exit 0 ;; esac; \
 	while :; do \
-		strategy=$$(python3 tools/all_retiming.py prepare "$(LINK_CFG)" "$(LINK_CFG_TIMING)" "$(KERNEL_NAME).ap_clk"); \
+		strategy=$$(python3 tools/all_retiming.py prepare "$(LINK_CFG)" "$(LINK_CFG_CONGESTION)" "$(KERNEL_NAME).ap_clk"); \
 		case "$$strategy" in \
-			congestion) config="$(LINK_CFG)" ;; \
-			timing) config="$(LINK_CFG_TIMING)" ;; \
+			timing) config="$(LINK_CFG)" ;; \
+			congestion) config="$(LINK_CFG_CONGESTION)" ;; \
 			succeeded) result=0; break ;; \
 			exhausted) result=2; break ;; \
 			*) echo "ERROR: Invalid retiming decision: $$strategy" >&2; exit 2 ;; \
