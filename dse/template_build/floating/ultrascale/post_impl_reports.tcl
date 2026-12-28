@@ -1,6 +1,6 @@
 # Vitis/Vivado post-route reporting for the Versal GEMM implementation.
-# Invoked by: prop=run.impl_1.STEPS.ROUTE_DESIGN.TCL.POST=./post_route_utilization.tcl
-# Uses the *already open* routed, full-system design; no open_project/open_run.
+# Invoked by: prop=run.impl_1.STEPS.POST_ROUTE_PHYS_OPT_DESIGN.TCL.POST=./post_impl_reports.tcl
+# Uses the *already open* routed, post-phys-opt full-system design; no open_project/open_run.
 # Reports go to _x.<target>.<platform>/reports/link/post_impl/.
 # Existing reports/link/utilization.rpt is preserved for compatibility.
 #
@@ -13,7 +13,7 @@
 #   3 = B: targeted debugging / optimization
 #   4 = C: potentially verbose specialist diagnostics
 # To override from the shell: POST_IMPL_TIER=1 make all_strategies
-# NOTE: This hook is BEFORE post-route physical optimization, if enabled.
+# NOTE: This hook runs AFTER post-route physical optimization (requires POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED=true).
 
 set REPORT_TIER 1
 if {[info exists ::env(POST_IMPL_TIER)]} {
