@@ -5,12 +5,14 @@
 SHELL := /bin/bash
 
 ############################## Help Section ##############################
-.PHONY: help all_full all_relink all_retiming all_retiming_full all_no_hls clean cleanall test run build host xclbin emconfig hls all sd_card gen_run_app check-vitis check-devices check-xrt
+.PHONY: help all_full all_strategies_full all_strategies all_relink all_retiming all_retiming_full all_no_hls clean cleanall test run build host xclbin emconfig hls all sd_card gen_run_app check-vitis check-devices check-xrt
 
 help::
 	@echo "Makefile Usage:"
 	@echo "  make all TARGET=<sw_emu/hw_emu/hw> HOST_ARCH=<aarch64/x86> [DEVICE=<platform.xpfm>] [EDGE_COMMON_SW=<versal common image path>]"
 	@echo ""
+	@echo "  make all_strategies: track timing and congestion attempts, then run report cleanup."
+	@echo "  make all_strategies_full: same tracked attempts, without final report cleanup."
 	@echo "  make all_retiming: start or resume link attempts from runs.csv."
 	@echo "  make all_retiming_full: same retiming attempts, without final report cleanup."
 	@echo "  make report: preserve build reports and remove .ipcache."
@@ -56,7 +58,8 @@ KERNEL_DIR  ?= src
 HOST_DIR    ?= benchmark_host
 
 KERNEL_CFG  ?= hls.cfg
-LINK_CFG    ?= system.cfg
+LINK_CFG    ?= system_timing.cfg
+LINK_CFG_CONGESTION ?= system_congestion.cfg
 
 # Sources
 KERNEL_SRCS ?= $(KERNEL_DIR)/$(KERNEL_NAME).cpp
@@ -188,14 +191,36 @@ all_relink:
 	@rm -rf "$(TEMP_DIR)/link" "$(TEMP_DIR)/reports/link" "$(TEMP_DIR)/logs/link"
 	@$(MAKE) all_full || { status=$$?; rm -f "$(FINAL_XCLBIN)"; exit $$status; }
 
+# Both targets track attempts; only all_strategies performs final cleanup.
+all_strategies all_strategies_full:
+	+@set -e; \
+	read -r flags _ <<< "$$MAKEFLAGS"; \
+	case "$$flags" in -*) ;; *q*) exit 1 ;; *[nt]*) exit 0 ;; esac; \
+	for strategy in timing congestion; do \
+		case "$$strategy" in \
+			timing) config="$(LINK_CFG)" ;; \
+			congestion) config="$(LINK_CFG_CONGESTION)" ;; \
+		esac; \
+		python3 tools/all_retiming.py prepare-fixed "$$strategy" "$$config" "$(KERNEL_NAME).ap_clk"; \
+		status=0; \
+		$(MAKE) TRACK_LINK_FAILURE=1 LINK_CFG="$$config" all_relink || status=$$?; \
+		python3 tools/all_retiming.py record "$$status" "$(TEMP_DIR)/reports" "$(LINK_OUTPUT)" --latest; \
+		if [ "$$status" -eq 0 ] || [ "$$strategy" = congestion ] || [ ! -f "$(TEMP_DIR)/link/.failed" ]; then break; fi; \
+		echo "INFO: Timing link failed. Retrying with the congestion config."; \
+		$(MAKE) reuse_report; \
+	done; \
+	if [ "$@" = all_strategies ]; then $(MAKE) report; fi; \
+	exit "$$status"
+
 all_retiming all_retiming_full:
 	+@set -e; \
 	read -r flags _ <<< "$$MAKEFLAGS"; \
 	case "$$flags" in -*) ;; *q*) exit 1 ;; *[nt]*) exit 0 ;; esac; \
 	while :; do \
-		strategy=$$(python3 tools/all_retiming.py prepare "$(LINK_CFG)" "$(KERNEL_NAME).ap_clk"); \
+		strategy=$$(python3 tools/all_retiming.py prepare "$(LINK_CFG)" "$(LINK_CFG_CONGESTION)" "$(KERNEL_NAME).ap_clk"); \
 		case "$$strategy" in \
-			default) config="$(LINK_CFG)" ;; \
+			timing) config="$(LINK_CFG)" ;; \
+			congestion) config="$(LINK_CFG_CONGESTION)" ;; \
 			succeeded) result=0; break ;; \
 			exhausted) result=2; break ;; \
 			*) echo "ERROR: Invalid retiming decision: $$strategy" >&2; exit 2 ;; \
@@ -258,6 +283,9 @@ $(LINK_OUTPUT): $(KERNEL_XO) $(LINK_CFG) | $(BUILD_DIR)
 	$(VPP) $(VPP_FLAGS) -l --config "$(LINK_CFG)" --temp_dir $(TEMP_DIR) $(VPP_LDFLAGS) -o $@ $< || { \
 		status=$$?; \
 		rm -f "$@"; \
+		if [ "$(TRACK_LINK_FAILURE)" = "1" ]; then \
+			mkdir -p "$(TEMP_DIR)/link" && touch "$(TEMP_DIR)/link/.failed"; \
+		fi; \
 		exit $$status; \
 	}
 
@@ -402,12 +430,12 @@ report reuse_report:
 	@cp -a -r $(TEMP_DIR)/reports .report_backup/$(TEMP_DIR)/ 2>/dev/null || true
 	@cp -a -r $(TEMP_DIR)/logs .report_backup/$(TEMP_DIR)/ 2>/dev/null || true
 
-	@# Back up the run history and report/log archives for every platform.
+	@# Back up the run history and report archives for every platform.
 	@if [ -f runs.csv ]; then cp -a -- runs.csv .report_backup/; fi
-	@set -e; for path in "$(TEMP_DIR)"/reports_default_* "$(TEMP_DIR)"/logs_default_*; do \
+	@set -e; for path in "$(TEMP_DIR)"/reports_congestion_* "$(TEMP_DIR)"/reports_timing_* "$(TEMP_DIR)"/logs_congestion_* "$(TEMP_DIR)"/logs_timing_*; do \
 		[ ! -d "$$path" ] || cp -a -- "$$path" ".report_backup/$(TEMP_DIR)/"; \
 	done
-	@set -e; for path in _x*/reports_default_* _x*/logs_default_*; do \
+	@set -e; for path in _x*/reports_congestion_* _x*/reports_timing_* _x*/logs_congestion_* _x*/logs_timing_*; do \
 		[ -d "$$path" ] || continue; \
 		[ "$$(dirname -- "$$path")" -ef "$(TEMP_DIR)" ] && continue; \
 		cp -a --parents -- "$$path" .report_backup/; \

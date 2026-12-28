@@ -14,7 +14,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 RUNS = Path("runs.csv")
 COLUMNS = ("strategy", "frequency_mhz", "status", "wns_ns", "exit_code", "reports_dir", "failure_stage")
-STRATEGIES = ("default",)
+STRATEGIES = ("timing", "congestion")
 UNFINISHED = ("", "pending", "running", "interrupted")
 TIMING_REPORT = Path("link/post_impl/timing_setup_summary.rpt")
 CONFIG_SECTION = re.compile(rb"(?:\xef\xbb\xbf)?[ \t]*\[([^\]\r\n]+)\]")
@@ -176,31 +176,27 @@ def record_attempt(status, reports, link_output, latest=False):
 
 
 def next_attempt(rows):
-    lowest = None
+    lowest = {}
     for row in rows:
         if row["status"] == "failed":
             frequency_hz = row_frequency_hz(row)
-            if lowest is None or frequency_hz <= lowest[0]:
-                lowest = (frequency_hz, row)
+            previous = lowest.get(row["strategy"])
+            if previous is None or frequency_hz <= previous[0]:
+                lowest[row["strategy"]] = (frequency_hz, row)
 
-    if lowest is None:
-        return None
-
-    frequency_hz, row = lowest
-    wns = parse_wns(row["wns_ns"])
-    if wns is None or wns >= 0 or row["failure_stage"] == "after_link":
-        return None
-
-    period_ns = Fraction(NS_PER_SECOND, frequency_hz) - Fraction(wns)
-    estimate_hz = NS_PER_SECOND / period_ns
-    rounded_hz = (estimate_hz // STEP_HZ) * STEP_HZ
-    if not rounded_hz:
-        return None
-
-    strategy = row["strategy"]
-    print(f"INFO: {strategy} suggests {rounded_hz // HZ_PER_MHZ} MHz from "
-          f"{row['frequency_mhz']} MHz and WNS {row['wns_ns']} ns", file=sys.stderr)
-    return (strategy, rounded_hz, estimate_hz)
+    candidates = []
+    for strategy, (frequency_hz, row) in lowest.items():
+        wns = parse_wns(row["wns_ns"])
+        if wns is None or wns >= 0 or row["failure_stage"] == "after_link":
+            continue
+        period_ns = Fraction(NS_PER_SECOND, frequency_hz) - Fraction(wns)
+        estimate_hz = NS_PER_SECOND / period_ns
+        rounded_hz = (estimate_hz // STEP_HZ) * STEP_HZ
+        if rounded_hz:
+            print(f"INFO: {strategy} suggests {rounded_hz // HZ_PER_MHZ} MHz from "
+                  f"{row['frequency_mhz']} MHz and WNS {row['wns_ns']} ns", file=sys.stderr)
+            candidates.append((strategy, rounded_hz, estimate_hz))
+    return max(candidates, key=lambda candidate: candidate[2], default=None)
 
 
 def prepare_fixed_attempt(strategy, config, pin):
@@ -213,7 +209,7 @@ def prepare_fixed_attempt(strategy, config, pin):
           f"({pin} = {frequency_hz} Hz)")
 
 
-def prepare_attempt(config, pin):
+def prepare_attempt(configs, pin):
     rows = read_runs()
     row = next((item for item in rows if item["status"] in UNFINISHED), None)
     if row is not None:
@@ -225,14 +221,14 @@ def prepare_attempt(config, pin):
             print(f"INFO: {RUNS} already records a successful build.", file=sys.stderr)
             print("succeeded")
             return
-        if not rows:
-            strategy = STRATEGIES[0]
-            frequency_hz = config_clock(config, pin)
+        if not rows or all(item["strategy"] == "timing" for item in rows):
+            strategy = "timing" if not rows else "congestion"
+            frequency_hz = config_clock(configs[strategy], pin)
         else:
             candidate = next_attempt(rows)
             if candidate is None:
                 print("ERROR: Implementation failed. No lower positive 10 MHz clock can be derived "
-                      "from the lowest failed attempt. See runs.csv.", file=sys.stderr)
+                      "from the lowest failed attempts. See runs.csv.", file=sys.stderr)
                 print("exhausted")
                 return
             strategy, frequency_hz, _ = candidate
@@ -242,6 +238,7 @@ def prepare_attempt(config, pin):
 
     row.update(status="running", wns_ns="", exit_code="", reports_dir="", failure_stage="")
     write_runs(rows)
+    config = configs[strategy]
     config_clock(config, pin, frequency_hz)
     print(f"INFO: Building {strategy} at {frequency_mhz} MHz using {config} "
           f"({pin} = {frequency_hz} Hz)", file=sys.stderr)
@@ -252,7 +249,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     prepare = commands.add_parser("prepare", help="choose and configure the next attempt from runs.csv")
-    prepare.add_argument("config", type=Path)
+    prepare.add_argument("timing_cfg", type=Path)
+    prepare.add_argument("congestion_cfg", type=Path)
     prepare.add_argument("pin")
     prepare_fixed = commands.add_parser("prepare-fixed", help="record an attempt at the configured clock")
     prepare_fixed.add_argument("strategy", choices=STRATEGIES)
@@ -267,7 +265,7 @@ def main():
 
     try:
         if args.command == "prepare":
-            prepare_attempt(args.config, args.pin)
+            prepare_attempt({"timing": args.timing_cfg, "congestion": args.congestion_cfg}, args.pin)
         elif args.command == "prepare-fixed":
             prepare_fixed_attempt(args.strategy, args.config, args.pin)
         else:
